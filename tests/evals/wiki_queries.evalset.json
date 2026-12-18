@@ -1,0 +1,26 @@
+[
+  {
+    "name": "ask_wiki_multi_source_citation",
+    "input": "Combine my hook advice from Hook Ideas and mic advice from Microphone Setup into a short script.",
+    "expected_trajectory": [
+      "search_notes_wiki",
+      "load_note_source",
+      "wiki_remix_agent"
+    ],
+    "expected_output_contains": [
+      "[Hook Ideas,",
+      "[Microphone Setup,"
+    ]
+  },
+  {
+    "name": "ask_wiki_un_ingested_notice",
+    "input": "What did I say about lighting?",
+    "expected_trajectory": [
+      "search_notes_wiki",
+      "wiki_remix_agent"
+    ],
+    "expected_output_contains": [
+      "Ingest into Wiki"
+    ]
+  }
+]

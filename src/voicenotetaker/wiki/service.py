@@ -1,0 +1,597 @@
+"""Personal Notes Wiki service powered by WikiTemplate (llmwiki 0.2.1)."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import stat
+import sys
+import uuid
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .. import config
+from ..audio.clips import delete_draft_audio
+from ..models.router import HybridModelRouter
+
+
+def _load_llmwiki(wiki_root: Path) -> Any:
+    """Loads the bundled llmwiki package from data/notes_wiki/src."""
+    src_path = str((wiki_root / "src").resolve())
+    if src_path not in sys.path:
+        sys.path.insert(0, src_path)
+    import llmwiki.config as lw_config
+    import llmwiki.frontmatter as lw_frontmatter
+    import llmwiki.indexes as lw_indexes
+    import llmwiki.lint as lw_lint
+    import llmwiki.normalize as lw_normalize
+    import llmwiki.paths as lw_paths
+    import llmwiki.plans as lw_plans
+    import llmwiki.search as lw_search
+    import llmwiki.sources as lw_sources
+    import llmwiki.transactions as lw_transactions
+
+    return {
+        "config": lw_config,
+        "frontmatter": lw_frontmatter,
+        "indexes": lw_indexes,
+        "lint": lw_lint,
+        "normalize": lw_normalize,
+        "paths": lw_paths,
+        "plans": lw_plans,
+        "search": lw_search,
+        "sources": lw_sources,
+        "transactions": lw_transactions,
+    }
+
+
+def _slugify(value: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", value.strip().lower()).strip("-")
+    return slug[:48] or f"note-{uuid.uuid4().hex[:6]}"
+
+
+def _extract_final_transcript(body: str) -> str:
+    marker = "## Final Transcript"
+    if marker in body:
+        _, _, rest = body.partition(marker)
+        return rest.strip()
+    lines = [ln for ln in body.splitlines() if not ln.startswith("# ")]
+    return "\n".join(lines).strip()
+
+
+def _split_frontmatter(text: str) -> tuple[dict[str, Any], str]:
+    normalized = text.replace("\r\n", "\n")
+    if not normalized.startswith("---\n"):
+        return {}, normalized
+    end = normalized.find("\n---\n", 4)
+    if end < 0:
+        return {}, normalized
+    meta = yaml.safe_load(normalized[4:end]) or {}
+    if not isinstance(meta, dict):
+        meta = {}
+    return meta, normalized[end + 5 :]
+
+
+@dataclass
+class NoteSummary:
+    id: str
+    title: str
+    date: str
+    language: str
+    template_used: str
+    tags: list[str]
+    summary: str
+    ingestion_status: str  # "not_ingested" | "ingested"
+    locked: bool
+    word_count: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class PersonalWikiService:
+    """Manages data/notes_wiki/ with immutable raw/notes/, manual ingest, and maintenance."""
+
+    def __init__(self, wiki_dir: Path | None = None) -> None:
+        self._explicit_wiki_dir = wiki_dir
+
+    @property
+    def wiki_dir(self) -> Path:
+        return self._explicit_wiki_dir or config.get_notes_wiki_dir()
+
+    @property
+    def raw_notes_dir(self) -> Path:
+        return self.wiki_dir / "raw" / "notes"
+
+    def ensure_initialized(self) -> Path:
+        """Auto-initializes data/notes_wiki/ from WikiTemplate on first run."""
+        root = self.wiki_dir
+        first_init = not (root / "llmwiki.yaml").is_file()
+        if first_init:
+            template_src = config.get_wiki_template_source()
+            if template_src is None:
+                raise FileNotFoundError(
+                    "WikiTemplate not found. Expected DevelopmentDoc/WikiTemplate or templates/WikiTemplate."
+                )
+            root.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(
+                template_src,
+                root,
+                ignore=shutil.ignore_patterns(".venv", ".git", "__pycache__", "*.pyc", ".pytest_cache"),
+                dirs_exist_ok=True,
+            )
+
+        lw = _load_llmwiki(root)
+        cfg = lw["config"].Config.load(root)
+        for path in (
+            cfg.catalog_root,
+            cfg.derived_root,
+            root / "raw" / "notes",
+            root / ".llmwiki" / "plans",
+            root / ".llmwiki" / "staging",
+        ):
+            if not path.exists():
+                first_init = True
+                path.mkdir(parents=True, exist_ok=True)
+        if first_init:
+            lw["indexes"].build_indexes(cfg.bundle_root)
+        return root
+
+    def _catalog_records_by_path(self) -> dict[str, dict[str, Any]]:
+        root = self.ensure_initialized()
+        lw = _load_llmwiki(root)
+        cfg = lw["config"].Config.load(root)
+        records = lw["sources"].list_records(cfg)
+        by_path: dict[str, dict[str, Any]] = {}
+        for rec in records:
+            rel_path = str(rec.get("path") or "")
+            status = lw["sources"].record_status(cfg, rec)
+            by_path[rel_path] = {**rec, "current_status": status}
+        return by_path
+
+    def save_note(
+        self,
+        *,
+        title: str,
+        final_script: str,
+        language: str,
+        template_used: str = "default_hook_middle_end",
+        tags: list[str] | None = None,
+        summary: str | None = None,
+        draft_id: str | None = None,
+        note_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Saves a finalized note ONLY to raw/notes/<id>.md, locks 0444, and deletes draft audio.
+
+        Never performs automatic wiki ingestion.
+        """
+        self.ensure_initialized()
+        self.raw_notes_dir.mkdir(parents=True, exist_ok=True)
+
+        now_local = datetime.now().astimezone().replace(microsecond=0)
+        date_prefix = now_local.date().isoformat()
+        clean_title = (title or "").strip() or f"Voice Note {date_prefix}"
+        clean_script = (final_script or "").strip()
+        if not clean_script:
+            raise ValueError("Cannot save an empty script.")
+
+        base_id = note_id or f"{date_prefix}-{_slugify(clean_title)}"
+        candidate_id = base_id
+        counter = 2
+        while (self.raw_notes_dir / f"{candidate_id}.md").exists():
+            candidate_id = f"{base_id}-{counter}"
+            counter += 1
+
+        clean_tags = [str(t).strip() for t in (tags or []) if str(t).strip()]
+        if not clean_tags:
+            clean_tags = ["voice-note", language]
+
+        clean_summary = (summary or "").strip()
+        if not clean_summary:
+            first_line = next(
+                (ln.strip() for ln in clean_script.splitlines() if ln.strip() and not ln.startswith("#")),
+                clean_title,
+            )
+            clean_summary = first_line[:180]
+
+        frontmatter = {
+            "id": candidate_id,
+            "title": clean_title,
+            "date": now_local.isoformat(),
+            "language": language,
+            "template_used": template_used or "raw_cleaned_draft",
+            "tags": clean_tags,
+            "summary": clean_summary,
+        }
+        yaml_block = yaml.safe_dump(
+            frontmatter,
+            sort_keys=False,
+            allow_unicode=True,
+            default_flow_style=False,
+        ).rstrip()
+        markdown = f"---\n{yaml_block}\n---\n\n# {clean_title}\n\n## Final Transcript\n\n{clean_script}\n"
+
+        target_path = self.raw_notes_dir / f"{candidate_id}.md"
+        tmp_path = self.raw_notes_dir / f".{candidate_id}.{uuid.uuid4().hex[:6]}.tmp"
+        try:
+            with tmp_path.open("w", encoding="utf-8") as fh:
+                fh.write(markdown)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, target_path)
+            written = target_path.read_text(encoding="utf-8")
+            if written != markdown:
+                raise OSError("Written note content failed verification.")
+            os.chmod(target_path, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+        deleted_bytes = delete_draft_audio(draft_id) if draft_id else 0
+        detail = self.get_note(candidate_id)
+        return {
+            "note": detail,
+            "deleted_audio_bytes": deleted_bytes,
+            "deleted_audio_mb": round(deleted_bytes / (1024 * 1024), 2),
+        }
+
+    def list_notes(
+        self,
+        *,
+        q: str = "",
+        language: str = "",
+        tag: str = "",
+        ingestion_status: str = "all",
+    ) -> list[dict[str, Any]]:
+        """Lists all saved notes in raw/notes/ with ingestion status badges."""
+        self.ensure_initialized()
+        catalog = self._catalog_records_by_path()
+        query_lower = q.strip().lower()
+        tag_lower = tag.strip().lower()
+        items: list[dict[str, Any]] = []
+
+        for path in sorted(self.raw_notes_dir.glob("*.md"), reverse=True):
+            if path.name.lower() == "readme.md":
+                continue
+            raw_text = path.read_text(encoding="utf-8")
+            meta, body = _split_frontmatter(raw_text)
+            note_id = str(meta.get("id") or path.stem)
+            title = str(meta.get("title") or path.stem)
+            date_str = str(meta.get("date") or "")
+            lang = str(meta.get("language") or "en")
+            tpl = str(meta.get("template_used") or "raw_cleaned_draft")
+            tags_list = [str(t) for t in (meta.get("tags") or [])]
+            summary = str(meta.get("summary") or "")
+            rel = f"raw/notes/{path.name}"
+            rec = catalog.get(rel)
+            is_ingested = bool(rec and rec.get("current_status") == "ingested")
+            status_str = "ingested" if is_ingested else "not_ingested"
+
+            if language and lang != language:
+                continue
+            if tag_lower and not any(t.lower() == tag_lower for t in tags_list):
+                continue
+            if ingestion_status in {"ingested", "not_ingested"} and status_str != ingestion_status:
+                continue
+            if query_lower:
+                haystack = f"{note_id} {title} {summary} {' '.join(tags_list)} {body}".lower()
+                if query_lower not in haystack:
+                    continue
+
+            transcript = _extract_final_transcript(body)
+            word_count = len(transcript.split()) if lang == "en" else len(transcript.replace(" ", ""))
+            locked = (path.stat().st_mode & 0o222) == 0
+
+            items.append(
+                NoteSummary(
+                    id=note_id,
+                    title=title,
+                    date=date_str,
+                    language=lang,
+                    template_used=tpl,
+                    tags=tags_list,
+                    summary=summary,
+                    ingestion_status=status_str,
+                    locked=locked,
+                    word_count=word_count,
+                ).to_dict()
+            )
+        return items
+
+    def get_note(self, note_id: str) -> dict[str, Any]:
+        self.ensure_initialized()
+        safe_id = Path(note_id).name
+        path = self.raw_notes_dir / f"{safe_id}.md"
+        if not path.is_file():
+            raise FileNotFoundError(f"Note '{note_id}' not found.")
+        raw_text = path.read_text(encoding="utf-8")
+        meta, body = _split_frontmatter(raw_text)
+        catalog = self._catalog_records_by_path()
+        rel = f"raw/notes/{path.name}"
+        rec = catalog.get(rel)
+        is_ingested = bool(rec and rec.get("current_status") == "ingested")
+        ref_rel = f"wiki/references/{safe_id}.md"
+        ref_exists = (self.wiki_dir / ref_rel).is_file()
+        transcript = _extract_final_transcript(body)
+        lang = str(meta.get("language") or "en")
+        word_count = len(transcript.split()) if lang == "en" else len(transcript.replace(" ", ""))
+        locked = (path.stat().st_mode & 0o222) == 0
+
+        return {
+            "id": str(meta.get("id") or safe_id),
+            "title": str(meta.get("title") or safe_id),
+            "date": str(meta.get("date") or ""),
+            "language": lang,
+            "template_used": str(meta.get("template_used") or "raw_cleaned_draft"),
+            "tags": [str(t) for t in (meta.get("tags") or [])],
+            "summary": str(meta.get("summary") or ""),
+            "ingestion_status": "ingested" if is_ingested else "not_ingested",
+            "locked": locked,
+            "word_count": word_count,
+            "raw_markdown": raw_text,
+            "final_transcript": transcript,
+            "source_id": rec.get("id") if rec else None,
+            "wiki_reference_path": ref_rel if ref_exists else None,
+        }
+
+    async def ingest_note(self, note_id: str, router: HybridModelRouter) -> dict[str, Any]:
+        """Manually ingests one saved raw/notes/<id>.md into the OKF Personal Notes Wiki."""
+        root = self.ensure_initialized()
+        note = self.get_note(note_id)
+        if note["ingestion_status"] == "ingested" and note.get("wiki_reference_path"):
+            return {
+                "note": note,
+                "source_id": note.get("source_id"),
+                "wiki_pages_updated": [note["wiki_reference_path"]],
+                "already_ingested": True,
+            }
+
+        note_path = self.raw_notes_dir / f"{note['id']}.md"
+        lw = _load_llmwiki(root)
+        cfg = lw["config"].Config.load(root)
+
+        note_uri = f"urn:voicenotetaker:note:{note['id']}"
+        record, _created = lw["sources"].add_source(
+            cfg, note_path, title=note["title"], original_uri=note_uri
+        )
+        source_id = str(record["id"])
+        lw["normalize"].normalize_source(cfg, source_id, ocr="off")
+        record = lw["sources"].load_record(cfg, source_id)
+        content_hash = str(record["content_hash"])
+
+        synthesized_body = await self._synthesize_wiki_reference(note, source_id, router)
+
+        now_utc = datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        okf_meta = {
+            "type": "Reference",
+            "title": note["title"],
+            "description": note["summary"] or f"Reference page for voice note {note['title']}.",
+            "tags": note["tags"],
+            "status": "draft",
+            "generated": {
+                "by": f"voicenotetaker/{config.load_settings(include_model_status=False).get('local_llm_tier', 'local')}",
+                "at": now_utc,
+            },
+            "sources": [
+                {
+                    "id": source_id,
+                    "resource": note_uri,
+                    "title": note["title"],
+                    "content_hash": content_hash,
+                }
+            ],
+        }
+        yaml_meta = yaml.safe_dump(
+            okf_meta,
+            sort_keys=False,
+            allow_unicode=True,
+            default_flow_style=False,
+        ).rstrip()
+        okf_content = (
+            f"---\n{yaml_meta}\n---\n\n"
+            f"# {note['title']}\n\n"
+            f"{synthesized_body.strip()}\n\n"
+            f"[^{source_id}]: Source voice note `{note['id']}` (`raw/notes/{note['id']}.md`, {note['date']}).\n"
+        )
+
+        ref_rel = f"wiki/references/{note['id']}.md"
+        ref_path = root / ref_rel
+        expected_sha = lw["paths"].sha256_file(ref_path) if ref_path.is_file() else None
+        plan_id = f"ingest-{_slugify(note['id'])}-{uuid.uuid4().hex[:6]}"
+        plan = {
+            "version": 2,
+            "id": plan_id,
+            "created_at": now_utc,
+            "actor": "voicenotetaker-wiki-ingest",
+            "risk": "low",
+            "summary": f"Ingest voice note '{note['title']}' ({note['id']})",
+            "sources": [{"id": source_id, "content_hash": content_hash}],
+            "operations": [
+                {
+                    "op": "write",
+                    "path": ref_rel,
+                    "content": okf_content,
+                    "expected_sha256": expected_sha,
+                }
+            ],
+        }
+        lw["plans"].validate_plan(cfg, plan, check_hashes=True)
+        lw["transactions"].apply_plan(cfg, plan, approved=True)
+
+        updated_note = self.get_note(note["id"])
+        return {
+            "note": updated_note,
+            "source_id": source_id,
+            "wiki_pages_updated": [ref_rel, "wiki/references/index.md", "wiki/index.md"],
+            "already_ingested": False,
+        }
+
+    async def _synthesize_wiki_reference(
+        self,
+        note: dict[str, Any],
+        source_id: str,
+        router: HybridModelRouter,
+    ) -> str:
+        """Uses active Local or Gemini LLM to synthesize a clean OKF reference page with citations."""
+        system_prompt = (
+            "You are a knowledge organizer turning a creator's voice script into a concise OKF Markdown reference page. "
+            "Preserve facts accurately, output clean Markdown sections (Overview, Key Takeaways, Script Highlights), "
+            f"and cite every paragraph with [^{source_id}]."
+        )
+        user_prompt = (
+            f"Title: {note['title']}\n"
+            f"Language: {note['language']}\n"
+            f"Date: {note['date']}\n"
+            f"Tags: {', '.join(note['tags'])}\n\n"
+            f"Transcript:\n{note['final_transcript']}"
+        )
+        try:
+            generated = await router.generate_text("wiki_ingest", system_prompt, user_prompt, temperature=0.2)
+            if generated:
+                if f"[^{source_id}]" not in generated:
+                    generated = f"{generated.rstrip()} [^{source_id}]"
+                return generated
+        except Exception:
+            pass
+
+        # Deterministic offline fallback when no live LLM server is running
+        excerpt = note["final_transcript"].strip()
+        return (
+            f"## Overview\n\n"
+            f"{note['summary'] or note['title']} [^{source_id}]\n\n"
+            f"## Script Content\n\n"
+            f"{excerpt} [^{source_id}]"
+        )
+
+    def get_wiki_stats(self) -> dict[str, Any]:
+        root = self.ensure_initialized()
+        notes = self.list_notes()
+        total_notes = len(notes)
+        ingested_count = sum(1 for n in notes if n["ingestion_status"] == "ingested")
+        un_ingested_count = total_notes - ingested_count
+
+        lw = _load_llmwiki(root)
+        cfg = lw["config"].Config.load(root)
+        wiki_pages_count = len(list(lw["paths"].iter_markdown(cfg.bundle_root)))
+
+        state_file = config.get_data_dir() / "wiki_maintenance_state.json"
+        last_maintenance_at = None
+        health_status = "healthy"
+        if state_file.is_file():
+            try:
+                state = json.loads(state_file.read_text(encoding="utf-8"))
+                last_maintenance_at = state.get("checked_at")
+                health_status = state.get("health_status", "healthy")
+            except Exception:
+                pass
+
+        return {
+            "total_notes": total_notes,
+            "ingested_count": ingested_count,
+            "un_ingested_count": un_ingested_count,
+            "wiki_pages_count": wiki_pages_count,
+            "last_maintenance_at": last_maintenance_at,
+            "health_status": health_status,
+        }
+
+    def run_maintenance(self) -> dict[str, Any]:
+        """Runs llmwiki doctor/lint/link/index checks and safe repair without touching raw/notes/."""
+        root = self.ensure_initialized()
+        lw = _load_llmwiki(root)
+        cfg = lw["config"].Config.load(root)
+
+        repairs_made: list[str] = []
+        checks: list[dict[str, str]] = []
+
+        layout_ok = cfg.bundle_root.is_dir() and cfg.raw_root.is_dir() and (root / "schemas/change-plan.schema.json").is_file()
+        checks.append(
+            {
+                "name": "doctor_layout",
+                "status": "passed" if layout_ok else "error",
+                "detail": "Wiki bundle, raw/ vault, and OKF schemas present." if layout_ok else "Missing wiki template directories.",
+            }
+        )
+
+        stale_indexes = lw["indexes"].build_indexes(cfg.bundle_root, check=True)
+        if stale_indexes:
+            changed = lw["indexes"].build_indexes(cfg.bundle_root, check=False)
+            for p in changed:
+                repairs_made.append(f"Rebuilt stale index: {p.relative_to(root).as_posix()}")
+            checks.append(
+                {
+                    "name": "index_check",
+                    "status": "repaired",
+                    "detail": f"Rebuilt {len(changed)} stale index file(s).",
+                }
+            )
+        else:
+            checks.append(
+                {
+                    "name": "index_check",
+                    "status": "passed",
+                    "detail": "All wiki directory indexes are up to date.",
+                }
+            )
+
+        issues_before = lw["lint"].lint_project(cfg)
+        link_codes = {"broken-link", "broken-anchor", "unsafe-link", "wikilink"}
+        link_issues = [i for i in issues_before if i.code in link_codes]
+        checks.append(
+            {
+                "name": "link_check",
+                "status": "passed" if not link_issues else "warning",
+                "detail": "No broken or unsafe internal links." if not link_issues else f"Detected {len(link_issues)} link issue(s).",
+            }
+        )
+
+        error_count = sum(1 for i in issues_before if i.severity == "error")
+        warning_count = sum(1 for i in issues_before if i.severity == "warning")
+        checks.append(
+            {
+                "name": "lint_check",
+                "status": "passed" if error_count == 0 else "error",
+                "detail": f"{error_count} error(s), {warning_count} warning(s) across wiki bundle.",
+            }
+        )
+
+        checked_at = datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        health_status = "errors" if error_count > 0 else ("warnings" if warning_count > 0 else "healthy")
+        report_status = (
+            "issues_remaining"
+            if error_count > 0
+            else ("repaired" if repairs_made else "healthy")
+        )
+
+        state_file = config.get_data_dir() / "wiki_maintenance_state.json"
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(
+            json.dumps({"checked_at": checked_at, "health_status": health_status}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+        stats = self.get_wiki_stats()
+        summary = (
+            f"Wiki is healthy ({stats['ingested_count']}/{stats['total_notes']} notes ingested, {stats['wiki_pages_count']} wiki pages)."
+            if report_status == "healthy"
+            else (
+                f"Repaired {len(repairs_made)} item(s); wiki is now healthy."
+                if report_status == "repaired"
+                else f"Found {error_count} error(s) and {warning_count} warning(s)."
+            )
+        )
+
+        return {
+            "status": report_status,
+            "checked_at": checked_at,
+            "stats": stats,
+            "checks": checks,
+            "repairs_made": repairs_made,
+            "issues": [i.to_dict() for i in issues_before],
+            "summary": summary,
+        }

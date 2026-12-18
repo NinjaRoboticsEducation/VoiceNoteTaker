@@ -1,0 +1,143 @@
+@import "tailwindcss";
+
+:root {
+  --color-navy-shell: #1a2332;
+  --color-navy-elevated: #243247;
+  --color-teal-primary: #2d8b8b;
+  --color-teal-hover: #237171;
+  --color-seafoam-accent: #a8dadc;
+  --color-cream-canvas: #f1faee;
+  --color-white-sheet: #ffffff;
+  --color-ink-primary: #1a2332;
+  --color-ink-secondary: #4a5b6c;
+  --color-border-hairline: rgba(26, 35, 50, 0.12);
+  --color-record-live: #c93b3b;
+  --color-status-amber: #b8732a;
+  --color-status-amber-bg: #fdf5eb;
+  --color-status-amber-ink: #8f5414;
+
+  --font-heading: "IBM Plex Sans", "Noto Sans JP", "Noto Sans TC", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-body: "Plus Jakarta Sans", "Noto Sans JP", "Noto Sans TC", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+@layer base {
+  html,
+  body {
+    margin: 0;
+    padding: 0;
+    background-color: var(--color-cream-canvas);
+    color: var(--color-ink-primary);
+    font-family: var(--font-body);
+    line-height: 1.65;
+    text-align: start;
+    font-size-adjust: from-font;
+  }
+
+  @supports not (font-size-adjust: from-font) {
+    html,
+    body {
+      line-height: 1.65;
+    }
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: var(--font-heading);
+    letter-spacing: -0.015em;
+    text-wrap: balance;
+  }
+
+  button,
+  [role="button"] {
+    cursor: pointer;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid var(--color-teal-primary);
+    outline-offset: 2px;
+  }
+}
+
+.font-heading {
+  font-family: var(--font-heading);
+}
+
+.font-body {
+  font-family: var(--font-body);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.hairline-border {
+  border: 1px solid var(--color-border-hairline);
+}
+
+.modal-shadow {
+  box-shadow: 0 4px 16px rgba(26, 35, 50, 0.08);
+}
+
+/* Native <dialog> scroll containment per modern-web-guidance */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  background: rgba(26, 35, 50, 0.56);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Dedicated drag handle UX & cross-browser selection suppression */
+.drag-handle {
+  cursor: grab;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.is-dragging .drag-handle,
+.drag-handle:active {
+  cursor: grabbing;
+}
+
+/* Accessible live-region visual hiding */
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+/* Animated waveform bar pulse */
+@keyframes wave-pulse {
+  0%, 100% {
+    transform: scaleY(0.35);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.wave-bar {
+  animation: wave-pulse 0.9s ease-in-out infinite;
+  transform-origin: center bottom;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wave-bar {
+    animation: none;
+  }
+}
