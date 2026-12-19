@@ -1,18 +1,22 @@
 import type {
   AppSettings,
   AskWikiResult,
+  DeleteNoteResult,
+  DeleteTemplateResult,
   DraftState,
   FinalizeDraftResult,
   HealthStatus,
   IngestionStatus,
   IngestNoteResult,
   ModelDownloadStatus,
+  ProviderOverride,
   SavedNoteDetail,
   SavedNoteSummary,
   SpeakingLanguage,
   TeleprompterPrepareResponse,
   TemplateDefinition,
   TemplateId,
+  TemplatePayload,
   WikiMaintenanceReport,
   WikiStats,
 } from '@/types/api';
@@ -41,8 +45,24 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   return (await response.json()) as T;
 }
 
+export class SseStreamError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SseStreamError';
+  }
+}
+
+export interface SseNoticePayload {
+  event?: string;
+  code?: string;
+  task?: string;
+  reason?: string;
+  message?: string;
+}
+
 export interface SseEventHandlers {
   onProgress?: (payload: Record<string, unknown>) => void;
+  onNotice?: (payload: SseNoticePayload) => void;
   onToken?: (text: string) => void;
   onPaused?: (draft: DraftState) => void;
   onDone?: (payload: Record<string, unknown>) => void;
@@ -100,28 +120,42 @@ async function consumeSse(
         // plain text data
       }
 
-      if (eventType === 'progress' && parsed && typeof parsed === 'object') {
-        handlers.onProgress?.(parsed as Record<string, unknown>);
-      } else if (eventType === 'token') {
+      let parsedObj: Record<string, unknown> | null = null;
+      if (parsed && typeof parsed === 'object') {
+        parsedObj = parsed as Record<string, unknown>;
+      }
+      const effectiveEvent =
+        eventType !== 'message'
+          ? eventType
+          : typeof parsedObj?.event === 'string'
+            ? parsedObj.event
+            : 'message';
+
+      if (effectiveEvent === 'progress' && parsedObj) {
+        handlers.onProgress?.(parsedObj);
+      } else if (effectiveEvent === 'notice' && parsedObj) {
+        handlers.onNotice?.(parsedObj as SseNoticePayload);
+      } else if (effectiveEvent === 'token') {
         if (typeof parsed === 'string') {
           handlers.onToken?.(parsed);
-        } else if (parsed && typeof parsed === 'object') {
-          const obj = parsed as { text?: string; token?: string; delta?: string };
+        } else if (parsedObj) {
+          const obj = parsedObj as { text?: string; token?: string; delta?: string };
           handlers.onToken?.(obj.text ?? obj.token ?? obj.delta ?? '');
         }
-      } else if (eventType === 'paused' && parsed && typeof parsed === 'object') {
-        const obj = parsed as { draft?: DraftState };
-        handlers.onPaused?.(obj.draft ?? (parsed as DraftState));
-      } else if (eventType === 'done' && parsed && typeof parsed === 'object') {
-        handlers.onDone?.(parsed as Record<string, unknown>);
-      } else if (eventType === 'error') {
+      } else if (effectiveEvent === 'paused' && parsedObj) {
+        const obj = parsedObj as { draft?: DraftState };
+        handlers.onPaused?.(obj.draft ?? (parsedObj as unknown as DraftState));
+      } else if (effectiveEvent === 'done' && parsedObj) {
+        handlers.onDone?.(parsedObj);
+      } else if (effectiveEvent === 'error') {
         const msg =
           typeof parsed === 'string'
             ? parsed
-            : ((parsed as { message?: string; detail?: string })?.message ??
-              (parsed as { detail?: string })?.detail ??
+            : ((parsedObj as { message?: string; detail?: string })?.detail ??
+              (parsedObj as { message?: string })?.message ??
               'Stream error');
         handlers.onError?.(msg);
+        throw new SseStreamError(msg);
       }
     }
   }
@@ -180,9 +214,39 @@ export const apiClient = {
     return requestJson<ModelDownloadStatus>(`/models/download/${encodeURIComponent(jobId)}`);
   },
 
+  startLocalServers(payload?: {
+    model_id?: string;
+    reuse_echolearning?: boolean;
+  }): Promise<Record<string, unknown>> {
+    return requestJson('/models/start-servers', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    });
+  },
+
   // 3. Multi-Clip Drafts & ADK Resumable Polishing
   getTemplates(): Promise<TemplateDefinition[]> {
     return requestJson<TemplateDefinition[]>('/templates');
+  },
+
+  createTemplate(payload: TemplatePayload): Promise<TemplateDefinition> {
+    return requestJson<TemplateDefinition>('/templates', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updateTemplate(id: string, payload: TemplatePayload): Promise<TemplateDefinition> {
+    return requestJson<TemplateDefinition>(`/templates/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteTemplate(id: string): Promise<DeleteTemplateResult> {
+    return requestJson<DeleteTemplateResult>(`/templates/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
   },
 
   createDraft(speakingLanguage: SpeakingLanguage, title?: string): Promise<DraftState> {
@@ -248,10 +312,17 @@ export const apiClient = {
     );
   },
 
-  refineDraft(draftId: string, speakingLanguage?: SpeakingLanguage): Promise<DraftState> {
+  refineDraft(
+    draftId: string,
+    speakingLanguage?: SpeakingLanguage,
+    providerOverride?: ProviderOverride | null,
+  ): Promise<DraftState> {
+    const body: Record<string, unknown> = {};
+    if (speakingLanguage) body.speaking_language = speakingLanguage;
+    if (providerOverride) body.provider_override = providerOverride;
     return requestJson<DraftState>(`/drafts/${encodeURIComponent(draftId)}/refine`, {
       method: 'POST',
-      body: JSON.stringify(speakingLanguage ? { speaking_language: speakingLanguage } : {}),
+      body: JSON.stringify(body),
     });
   },
 
@@ -259,8 +330,11 @@ export const apiClient = {
     draftId: string,
     speakingLanguage: SpeakingLanguage,
     handlers: SseEventHandlers,
+    providerOverride?: ProviderOverride | null,
   ): Promise<void> {
-    return consumeSse(`/drafts/${encodeURIComponent(draftId)}/refine/stream`, { speaking_language: speakingLanguage }, handlers);
+    const body: Record<string, unknown> = { speaking_language: speakingLanguage };
+    if (providerOverride) body.provider_override = providerOverride;
+    return consumeSse(`/drafts/${encodeURIComponent(draftId)}/refine/stream`, body, handlers);
   },
 
   structureDraft(
@@ -269,6 +343,7 @@ export const apiClient = {
       cleaned_draft: string;
       template_id: TemplateId;
       custom_outline?: string;
+      provider_override?: ProviderOverride | null;
     },
   ): Promise<DraftState> {
     return requestJson<DraftState>(`/drafts/${encodeURIComponent(draftId)}/structure`, {
@@ -283,6 +358,7 @@ export const apiClient = {
       cleaned_draft: string;
       template_id: TemplateId;
       custom_outline?: string;
+      provider_override?: ProviderOverride | null;
     },
     handlers: SseEventHandlers,
   ): Promise<void> {
@@ -328,6 +404,16 @@ export const apiClient = {
   ingestNote(noteId: string): Promise<IngestNoteResult> {
     return requestJson<IngestNoteResult>(`/notes/${encodeURIComponent(noteId)}/ingest`, {
       method: 'POST',
+    });
+  },
+
+  ingestNoteStream(noteId: string, handlers: SseEventHandlers): Promise<void> {
+    return consumeSse(`/notes/${encodeURIComponent(noteId)}/ingest/stream`, {}, handlers);
+  },
+
+  deleteNote(noteId: string): Promise<DeleteNoteResult> {
+    return requestJson<DeleteNoteResult>(`/notes/${encodeURIComponent(noteId)}`, {
+      method: 'DELETE',
     });
   },
 

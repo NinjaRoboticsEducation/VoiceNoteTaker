@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
+import time
 from collections.abc import AsyncGenerator
 from typing import Any
 
@@ -96,7 +98,7 @@ class WikiAgentService:
         """Builds the ADK 2.x read-only wiki_remix_agent with ToolContext tools."""
         return LlmAgent(
             name="wiki_remix_agent",
-            model=model or self.router.get_adk_model("ask_wiki"),
+            model=model or self.router.get_resilient_adk_model("ask_wiki"),
             instruction=(
                 "You are a creator's Personal Notes Wiki assistant. Answer questions or remix saved voice scripts "
                 "using ONLY facts from the provided ingested notes. Cite every claim or section inline using "
@@ -210,6 +212,15 @@ class WikiAgentService:
         if not clean_prompt:
             raise ValueError("Prompt cannot be empty.")
 
+        started_at = time.monotonic()
+        yield {
+            "event": "progress",
+            "stage": "searching",
+            "pct": 15,
+            "message": "Searching ingested wiki...",
+            "elapsed_seconds": 0,
+        }
+
         sources, un_ingested_count = self._select_sources(clean_prompt, note_ids=note_ids)
         if not sources:
             msg = (
@@ -217,6 +228,13 @@ class WikiAgentService:
                 if un_ingested_count > 0
                 else "No ingested notes found yet."
             )
+            yield {
+                "event": "progress",
+                "stage": "complete",
+                "pct": 100,
+                "message": "Complete",
+                "elapsed_seconds": int(time.monotonic() - started_at),
+            }
             yield {
                 "event": "done",
                 "answer": msg,
@@ -227,13 +245,98 @@ class WikiAgentService:
             }
             return
 
-        system_prompt, user_prompt = self._build_prompts(clean_prompt, mode, sources)
-        chunks: list[str] = []
-        async for token in self.router.stream_text("ask_wiki", system_prompt, user_prompt, temperature=0.2):
-            chunks.append(token)
-            yield {"event": "token", "text": token}
+        yield {
+            "event": "progress",
+            "stage": "context",
+            "pct": 30,
+            "message": f"Found {len(sources)} source note(s)...",
+            "elapsed_seconds": int(time.monotonic() - started_at),
+        }
 
+        system_prompt, user_prompt = self._build_prompts(clean_prompt, mode, sources)
+        yield {
+            "event": "progress",
+            "stage": "thinking",
+            "pct": 45,
+            "message": "Model reading context & thinking...",
+            "elapsed_seconds": int(time.monotonic() - started_at),
+        }
+
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        chunks: list[str] = []
+        stream_error: dict[str, BaseException] = {}
+
+        async def _collect_notice(payload: dict[str, Any]) -> None:
+            await queue.put({"_kind": "notice", **payload})
+
+        async def _produce() -> None:
+            try:
+                async for token in self.router.stream_text(
+                    "ask_wiki",
+                    system_prompt,
+                    user_prompt,
+                    temperature=0.2,
+                    notice_cb=_collect_notice,
+                ):
+                    await queue.put({"_kind": "token", "text": token})
+            except BaseException as exc:  # noqa: BLE001
+                stream_error["error"] = exc
+            finally:
+                await queue.put({"_kind": "done"})
+
+        producer = asyncio.create_task(_produce())
+        got_first_token = False
+        thinking_pct = 45
+        try:
+            while True:
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=2.0)
+                except TimeoutError:
+                    elapsed = int(time.monotonic() - started_at)
+                    if not got_first_token:
+                        thinking_pct = min(80, thinking_pct + 2)
+                        yield {
+                            "event": "progress",
+                            "stage": "thinking",
+                            "pct": thinking_pct,
+                            "message": "Model reading context & thinking...",
+                            "elapsed_seconds": elapsed,
+                        }
+                    continue
+
+                kind = item.pop("_kind", "")
+                if kind == "notice":
+                    item.setdefault("event", "notice")
+                    yield item
+                elif kind == "token":
+                    got_first_token = True
+                    token_text = str(item.get("text") or "")
+                    chunks.append(token_text)
+                    yield {"event": "token", "text": token_text}
+                elif kind == "done":
+                    break
+        finally:
+            if not producer.done():
+                producer.cancel()
+
+        if "error" in stream_error:
+            raise stream_error["error"]
+
+        yield {
+            "event": "progress",
+            "stage": "verifying",
+            "pct": 85,
+            "message": "Verifying citations...",
+            "elapsed_seconds": int(time.monotonic() - started_at),
+        }
         verified_answer, citations = verify_citations("".join(chunks), sources)
+        yield {
+            "event": "progress",
+            "stage": "complete",
+            "pct": 100,
+            "message": "Complete",
+            "elapsed_seconds": int(time.monotonic() - started_at),
+        }
         yield {
             "event": "done",
             "answer": verified_answer,

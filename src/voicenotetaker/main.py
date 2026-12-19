@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
+import time
 import uuid
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -24,14 +28,29 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import __version__, config
-from .agents.polishing_workflow import BUILTIN_TEMPLATES, PolishingWorkflowService
+from .agents.polishing_workflow import PolishingWorkflowService
 from .agents.wiki_agent import WikiAgentService
 from .audio.clips import save_uploaded_clip
 from .models.downloader import ModelDownloadManager
 from .models.router import HybridModelRouter, LocalNetworkViolationError
-from .teleprompter.engine import TeleprompterEngine
+from .models.server_manager import LocalServerManager
+from .teleprompter.engine import GeminiLiveTeleprompterSession, TeleprompterEngine
 from .teleprompter.matcher import ForgivingTeleprompterMatcher, split_script_sentences
+from .templates_store import (
+    create_template,
+    delete_template,
+    list_templates,
+    update_template,
+)
 from .wiki.service import PersonalWikiService
+
+if not logging.getLogger().handlers:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+logger = logging.getLogger("voicenotetaker.main")
 
 
 class SettingsPatchRequest(BaseModel):
@@ -42,6 +61,8 @@ class SettingsPatchRequest(BaseModel):
     low_memory_saver: bool | None = None
     use_shared_echolearning_models: bool | None = None
     local_llm_tier: str | None = None
+    gemini_plan_tier: str | None = None
+    auto_fallback_to_local: bool | None = None
     task_routing: dict[str, dict[str, str]] | None = None
 
 
@@ -57,6 +78,11 @@ class ModelDownloadRequest(BaseModel):
     model_ids: list[str] = Field(default_factory=lambda: [config.DEFAULT_LOCAL_LLM_ID])
     include_whisper_tiny: bool = True
     reuse_echolearning: bool = False
+
+
+class StartServersRequest(BaseModel):
+    model_id: str | None = None
+    reuse_echolearning: bool | None = None
 
 
 class CreateDraftRequest(BaseModel):
@@ -81,12 +107,14 @@ class ReorderClipsRequest(BaseModel):
 
 class RefineDraftRequest(BaseModel):
     speaking_language: str | None = None
+    provider_override: str | None = None
 
 
 class StructureDraftRequest(BaseModel):
     cleaned_draft: str
     template_id: str = "default_hook_middle_end"
     custom_outline: str = ""
+    provider_override: str | None = None
 
 
 class FinalizeDraftRequest(BaseModel):
@@ -117,6 +145,164 @@ class TeleprompterPrepareRequest(BaseModel):
     source_id: str | None = None
 
 
+class TemplateUpsertRequest(BaseModel):
+    name: str
+    description: str = ""
+    sections: list[str] = Field(default_factory=list)
+
+
+def _sse(event_name: str, payload: dict[str, Any]) -> str:
+    body = {"event": event_name, **payload}
+    return f"event: {event_name}\ndata: {json.dumps(body, ensure_ascii=False)}\n\n"
+
+
+async def _stream_workflow_step(
+    *,
+    initial_stage: str,
+    initial_message: str,
+    runner_coro_factory: Callable[[Callable[[dict[str, Any]], Awaitable[None]]], Awaitable[dict[str, Any]]],
+    text_field: str,
+    idle_timeout_seconds: float = 180.0,
+    max_duration_seconds: float = 3600.0,
+) -> AsyncGenerator[str, None]:
+    """Runs a resumable ADK workflow step with activity-based idle timeout and live SSE events."""
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    started_at = time.monotonic()
+    last_activity_at = started_at
+    current_stage = initial_stage
+    current_message = initial_message
+    current_pct = 5
+    streamed_any_token = False
+    result_holder: dict[str, Any] = {}
+    error_holder: dict[str, BaseException] = {}
+
+    async def _on_progress(payload: dict[str, Any]) -> None:
+        evt_type = str(payload.get("event") or "")
+        if evt_type == "notice":
+            await queue.put({"_kind": "notice", **payload})
+        elif evt_type == "token":
+            await queue.put({"_kind": "token", **payload})
+        else:
+            await queue.put({"_kind": "progress", **payload})
+
+    async def _run() -> None:
+        try:
+            result_holder["draft"] = await runner_coro_factory(_on_progress)
+        except BaseException as exc:  # noqa: BLE001
+            error_holder["error"] = exc
+        finally:
+            await queue.put({"_kind": "done"})
+
+    task = asyncio.create_task(_run())
+    yield _sse(
+        "progress",
+        {
+            "stage": current_stage,
+            "pct": current_pct,
+            "message": current_message,
+            "elapsed_seconds": 0,
+        },
+    )
+
+    try:
+        while True:
+            try:
+                item = await asyncio.wait_for(queue.get(), timeout=2.0)
+            except TimeoutError:
+                now = time.monotonic()
+                elapsed_float = now - started_at
+                idle_float = now - last_activity_at
+                if idle_float >= idle_timeout_seconds:
+                    if not task.done():
+                        task.cancel()
+                    yield _sse(
+                        "error",
+                        {
+                            "detail": (
+                                f"AI processing stalled with no progress for {int(idle_timeout_seconds)}s. "
+                                "Completed chunks are cached — please retry or switch AI mode."
+                            )
+                        },
+                    )
+                    return
+                if elapsed_float >= max_duration_seconds:
+                    if not task.done():
+                        task.cancel()
+                    yield _sse(
+                        "error",
+                        {
+                            "detail": (
+                                f"AI processing reached the safety limit of {int(max_duration_seconds)}s. "
+                                "Completed chunks are cached — please retry to resume."
+                            )
+                        },
+                    )
+                    return
+                elapsed = int(elapsed_float)
+                if current_pct < 92:
+                    current_pct = min(92, current_pct + 1)
+                yield _sse(
+                    "progress",
+                    {
+                        "stage": current_stage,
+                        "pct": current_pct,
+                        "message": current_message,
+                        "elapsed_seconds": elapsed,
+                    },
+                )
+                continue
+
+            kind = item.pop("_kind", "")
+            if kind == "notice":
+                last_activity_at = time.monotonic()
+                item.pop("event", None)
+                yield _sse("notice", item)
+            elif kind == "token":
+                last_activity_at = time.monotonic()
+                streamed_any_token = True
+                yield _sse("token", {"text": str(item.get("text") or "")})
+            elif kind == "progress":
+                last_activity_at = time.monotonic()
+                current_stage = str(item.get("stage") or current_stage)
+                current_message = str(item.get("message") or current_message)
+                pct_val = item.get("pct")
+                if isinstance(pct_val, (int, float)):
+                    current_pct = max(current_pct, int(pct_val))
+                yield _sse(
+                    "progress",
+                    {
+                        **item,
+                        "stage": current_stage,
+                        "pct": current_pct,
+                        "message": current_message,
+                        "elapsed_seconds": int(time.monotonic() - started_at),
+                    },
+                )
+            elif kind == "done":
+                break
+    finally:
+        if not task.done():
+            task.cancel()
+
+    if "error" in error_holder:
+        yield _sse("error", {"detail": str(error_holder["error"])})
+        return
+
+    draft = result_holder["draft"]
+    yield _sse(
+        "progress",
+        {
+            "stage": "complete",
+            "pct": 100,
+            "message": "Complete",
+            "elapsed_seconds": int(time.monotonic() - started_at),
+        },
+    )
+    if not streamed_any_token:
+        yield _sse("token", {"text": str(draft.get(text_field) or "")})
+    yield _sse("paused", {"draft": draft})
+
+
 def create_app(
     *,
     router: HybridModelRouter | None = None,
@@ -125,6 +311,7 @@ def create_app(
     wiki_agent_service: WikiAgentService | None = None,
     teleprompter_engine: TeleprompterEngine | None = None,
     download_manager: ModelDownloadManager | None = None,
+    server_manager: LocalServerManager | None = None,
 ) -> FastAPI:
     """Builds the VoiceNoteTaker FastAPI application."""
     active_router = router or HybridModelRouter()
@@ -132,7 +319,11 @@ def create_app(
     active_polishing = polishing_service or PolishingWorkflowService(active_router, active_wiki)
     active_wiki_agent = wiki_agent_service or WikiAgentService(active_router, active_wiki)
     active_teleprompter = teleprompter_engine or TeleprompterEngine(active_router)
-    active_downloads = download_manager or ModelDownloadManager()
+    active_server_manager = server_manager or LocalServerManager()
+    active_downloads = download_manager or ModelDownloadManager(
+        router=active_router,
+        server_manager=active_server_manager,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -223,11 +414,53 @@ def create_app(
             raise HTTPException(status_code=404, detail="Download job not found.")
         return job.to_dict()
 
+    @app.post("/api/models/start-servers")
+    async def post_start_local_servers(req: StartServersRequest | None = None) -> dict[str, Any]:
+        settings = config.load_settings(include_model_status=False)
+        model_id = (req.model_id if req and req.model_id else None) or str(
+            settings.get("local_llm_tier") or config.DEFAULT_LOCAL_LLM_ID
+        )
+        use_shared = (
+            req.reuse_echolearning
+            if req is not None and req.reuse_echolearning is not None
+            else bool(settings.get("use_shared_echolearning_models", False))
+        )
+        models_dir = config.get_models_dir(use_shared_override=use_shared)
+        return await active_server_manager.ensure_local_servers(model_id, models_dir, active_router)
+
     # --- Templates & Multi-Clip Drafts ---
 
     @app.get("/api/templates")
     async def get_templates() -> list[dict[str, Any]]:
-        return BUILTIN_TEMPLATES
+        return list_templates()
+
+    @app.post("/api/templates")
+    async def post_create_template(req: TemplateUpsertRequest) -> dict[str, Any]:
+        try:
+            return create_template(req.name, req.description, req.sections)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/api/templates/{template_id}")
+    async def put_update_template(template_id: str, req: TemplateUpsertRequest) -> dict[str, Any]:
+        try:
+            return update_template(
+                template_id,
+                name=req.name,
+                description=req.description,
+                sections=req.sections,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/templates/{template_id}")
+    async def delete_template_endpoint(template_id: str) -> dict[str, Any]:
+        try:
+            return delete_template(template_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/api/drafts")
     async def post_create_draft(req: CreateDraftRequest) -> dict[str, Any]:
@@ -319,6 +552,7 @@ def create_app(
             return await active_polishing.refine(
                 draft_id,
                 speaking_language=req.speaking_language if req else None,
+                provider_override=req.provider_override if req else None,
             )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -331,19 +565,23 @@ def create_app(
     async def post_refine_draft_stream(
         draft_id: str, req: RefineDraftRequest | None = None
     ) -> StreamingResponse:
-        async def _events():
-            yield f"data: {json.dumps({'event': 'progress', 'stage': 'transcribing'})}\n\n"
-            try:
-                draft = await active_polishing.refine(
+        lang = req.speaking_language if req else None
+        provider_override = req.provider_override if req else None
+        return StreamingResponse(
+            _stream_workflow_step(
+                initial_stage="preparing",
+                initial_message="Preparing audio clips...",
+                runner_coro_factory=lambda cb: active_polishing.refine(
                     draft_id,
-                    speaking_language=req.speaking_language if req else None,
-                )
-                yield f"data: {json.dumps({'event': 'token', 'text': draft['stage1_cleaned_draft']})}\n\n"
-                yield f"data: {json.dumps({'event': 'paused', 'draft': draft})}\n\n"
-            except Exception as exc:
-                yield f"data: {json.dumps({'event': 'error', 'detail': str(exc)})}\n\n"
-
-        return StreamingResponse(_events(), media_type="text/event-stream")
+                    speaking_language=lang,
+                    provider_override=provider_override,
+                    progress_cb=cb,
+                ),
+                text_field="stage1_cleaned_draft",
+            ),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @app.post("/api/drafts/{draft_id}/structure")
     async def post_structure_draft(
@@ -355,6 +593,7 @@ def create_app(
                 cleaned_draft=req.cleaned_draft,
                 template_id=req.template_id,
                 custom_outline=req.custom_outline,
+                provider_override=req.provider_override,
             )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -367,21 +606,23 @@ def create_app(
     async def post_structure_draft_stream(
         draft_id: str, req: StructureDraftRequest
     ) -> StreamingResponse:
-        async def _events():
-            yield f"data: {json.dumps({'event': 'progress', 'stage': 'structuring'})}\n\n"
-            try:
-                draft = await active_polishing.structure(
+        return StreamingResponse(
+            _stream_workflow_step(
+                initial_stage="structuring",
+                initial_message="Structuring presentation script with AI...",
+                runner_coro_factory=lambda cb: active_polishing.structure(
                     draft_id,
                     cleaned_draft=req.cleaned_draft,
                     template_id=req.template_id,
                     custom_outline=req.custom_outline,
-                )
-                yield f"data: {json.dumps({'event': 'token', 'text': draft['stage2_structured_script']})}\n\n"
-                yield f"data: {json.dumps({'event': 'paused', 'draft': draft})}\n\n"
-            except Exception as exc:
-                yield f"data: {json.dumps({'event': 'error', 'detail': str(exc)})}\n\n"
-
-        return StreamingResponse(_events(), media_type="text/event-stream")
+                    provider_override=req.provider_override,
+                    progress_cb=cb,
+                ),
+                text_field="stage2_structured_script",
+            ),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @app.post("/api/drafts/{draft_id}/finalize")
     async def post_finalize_draft(
@@ -424,6 +665,15 @@ def create_app(
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @app.delete("/api/notes/{note_id}")
+    async def delete_note_endpoint(note_id: str) -> dict[str, Any]:
+        try:
+            return active_wiki.delete_note(note_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/notes/{note_id}/ingest")
     async def post_ingest_note(note_id: str) -> dict[str, Any]:
         try:
@@ -432,6 +682,112 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/notes/{note_id}/ingest/stream")
+    async def post_ingest_note_stream(note_id: str) -> StreamingResponse:
+        async def _events() -> AsyncGenerator[str, None]:
+            queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+            started_at = time.monotonic()
+            current_stage = "registering"
+            current_message = "Preparing note for wiki ingestion..."
+            current_pct = 5
+            result_holder: dict[str, Any] = {}
+            error_holder: dict[str, BaseException] = {}
+
+            async def _on_progress(payload: dict[str, Any]) -> None:
+                await queue.put({"_kind": "progress", **payload})
+
+            async def _on_notice(payload: dict[str, Any]) -> None:
+                await queue.put({"_kind": "notice", **payload})
+
+            async def _run() -> None:
+                try:
+                    result_holder["result"] = await active_wiki.ingest_note(
+                        note_id,
+                        active_router,
+                        progress_cb=_on_progress,
+                        notice_cb=_on_notice,
+                    )
+                except BaseException as exc:  # noqa: BLE001
+                    error_holder["error"] = exc
+                finally:
+                    await queue.put({"_kind": "done"})
+
+            task = asyncio.create_task(_run())
+            yield _sse(
+                "progress",
+                {
+                    "stage": current_stage,
+                    "pct": current_pct,
+                    "message": current_message,
+                    "elapsed_seconds": 0,
+                },
+            )
+            try:
+                while True:
+                    try:
+                        item = await asyncio.wait_for(queue.get(), timeout=2.0)
+                    except TimeoutError:
+                        elapsed = int(time.monotonic() - started_at)
+                        if current_stage == "synthesizing" and current_pct < 85:
+                            current_pct = min(85, current_pct + 3)
+                        yield _sse(
+                            "progress",
+                            {
+                                "stage": current_stage,
+                                "pct": current_pct,
+                                "message": current_message,
+                                "elapsed_seconds": elapsed,
+                            },
+                        )
+                        continue
+
+                    kind = item.pop("_kind", "")
+                    if kind == "notice":
+                        item.pop("event", None)
+                        yield _sse("notice", item)
+                    elif kind == "progress":
+                        current_stage = str(item.get("stage") or current_stage)
+                        current_message = str(item.get("message") or current_message)
+                        pct_val = item.get("pct")
+                        if isinstance(pct_val, (int, float)):
+                            current_pct = max(current_pct, int(pct_val))
+                        yield _sse(
+                            "progress",
+                            {
+                                **item,
+                                "stage": current_stage,
+                                "pct": current_pct,
+                                "message": current_message,
+                                "elapsed_seconds": int(time.monotonic() - started_at),
+                            },
+                        )
+                    elif kind == "done":
+                        break
+            finally:
+                if not task.done():
+                    task.cancel()
+
+            if "error" in error_holder:
+                yield _sse("error", {"detail": str(error_holder["error"])})
+                return
+
+            yield _sse(
+                "progress",
+                {
+                    "stage": "complete",
+                    "pct": 100,
+                    "message": "Complete",
+                    "elapsed_seconds": int(time.monotonic() - started_at),
+                },
+            )
+            yield _sse("done", result_holder["result"])
+
+        return StreamingResponse(
+            _events(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @app.post("/api/notes/from-remix")
     async def post_save_remix_note(req: SaveRemixNoteRequest) -> dict[str, Any]:
@@ -488,11 +844,16 @@ def create_app(
                     mode=req.mode,
                     note_ids=req.note_ids,
                 ):
-                    yield f"data: {json.dumps(item)}\n\n"
+                    evt_name = str(item.get("event") or "message")
+                    yield _sse(evt_name, item)
             except Exception as exc:
-                yield f"data: {json.dumps({'event': 'error', 'detail': str(exc)})}\n\n"
+                yield _sse("error", {"detail": str(exc)})
 
-        return StreamingResponse(_events(), media_type="text/event-stream")
+        return StreamingResponse(
+            _events(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     # --- Forgiving Teleprompter ---
 
@@ -526,6 +887,81 @@ def create_app(
         await websocket.accept()
         matcher: ForgivingTeleprompterMatcher | None = None
         language = "en"
+        cloud_session: GeminiLiveTeleprompterSession | None = None
+        fallback_latched = False
+        active_engine = "local-whisper-tiny"
+        send_lock = asyncio.Lock()
+        ws_closed = False
+
+        async def _safe_send(payload: dict[str, Any]) -> None:
+            if ws_closed:
+                return
+            async with send_lock:
+                if not ws_closed:
+                    await websocket.send_json(payload)
+
+        async def _process_and_send_cue(transcript: str, engine_label: str) -> None:
+            if matcher is None or not transcript.strip():
+                return
+            cue = matcher.process_transcript(transcript)
+            await _safe_send(
+                {
+                    "type": "cue",
+                    **cue.to_dict(),
+                    "heard_text": transcript.strip(),
+                    "tracker_engine": engine_label,
+                }
+            )
+
+        async def _latch_cloud_fallback(exc: Exception) -> None:
+            nonlocal fallback_latched, active_engine, cloud_session
+            if fallback_latched:
+                return
+            fallback_latched = True
+            active_engine = "local-whisper-tiny"
+            old_session = cloud_session
+            cloud_session = None
+            if old_session is not None:
+                try:
+                    await old_session.close()
+                except Exception:
+                    pass
+            logger.warning(
+                "Gemini Live teleprompter failed (%s); latching session to local whisper-tiny.",
+                exc,
+            )
+            if not active_teleprompter.is_whisper_tiny_running():
+                await asyncio.to_thread(
+                    active_teleprompter.start_whisper_tiny,
+                    allow_fallback_when_cloud=True,
+                )
+            await _safe_send(
+                {
+                    "type": "notice",
+                    "code": "cloud_fallback_local",
+                    "message": (
+                        f"Gemini Live unavailable ({exc}); switched this session to local whisper-tiny."
+                    ),
+                }
+            )
+
+        async def _on_cloud_transcript(delta_text: str) -> None:
+            if not fallback_latched:
+                await _process_and_send_cue(delta_text, "gemini-live")
+
+        async def _on_cloud_error(exc: Exception) -> None:
+            settings = config.load_settings(include_model_status=False)
+            if bool(settings.get("auto_fallback_to_local", True)):
+                await _latch_cloud_fallback(exc)
+            else:
+                await _safe_send(
+                    {
+                        "type": "notice",
+                        "code": "cloud_error",
+                        "message": f"Gemini Live session error: {exc}",
+                    }
+                )
+
         try:
             while True:
                 message = await websocket.receive()
@@ -535,6 +971,10 @@ def create_app(
                     data = json.loads(message["text"])
                     msg_type = data.get("type")
                     if msg_type == "init":
+                        if cloud_session is not None:
+                            await cloud_session.close()
+                            cloud_session = None
+                        fallback_latched = False
                         raw_sentences = data.get("sentences") or []
                         sentences = [
                             str(item["text"] if isinstance(item, dict) else item)
@@ -546,7 +986,38 @@ def create_app(
                         matcher = ForgivingTeleprompterMatcher(
                             sentences, language=language, current_index=start_idx
                         )
-                        await websocket.send_json(
+                        route = active_router.resolve_route("teleprompter")
+                        settings = config.load_settings(include_model_status=False)
+                        auto_fallback = bool(settings.get("auto_fallback_to_local", True))
+
+                        if route.provider == "local":
+                            active_engine = "local-whisper-tiny"
+                            if not active_teleprompter.is_whisper_tiny_running():
+                                await asyncio.to_thread(active_teleprompter.start_whisper_tiny)
+                        else:
+                            active_engine = "gemini-live"
+                            try:
+                                session = active_teleprompter.create_cloud_live_session(
+                                    model=route.model,
+                                    language=language,
+                                    on_transcript=_on_cloud_transcript,
+                                    on_error=_on_cloud_error,
+                                )
+                                await session.connect()
+                                cloud_session = session
+                            except Exception as exc:
+                                if auto_fallback:
+                                    await _latch_cloud_fallback(exc)
+                                else:
+                                    await _safe_send(
+                                        {
+                                            "type": "notice",
+                                            "code": "cloud_error",
+                                            "message": f"Gemini Live failed to connect: {exc}",
+                                        }
+                                    )
+
+                        await _safe_send(
                             {
                                 "type": "cue",
                                 "current_index": matcher.current_index,
@@ -554,28 +1025,82 @@ def create_app(
                                 "matched_text": sentences[matcher.current_index] if sentences else "",
                                 "confidence": 1.0,
                                 "off_script": False,
+                                "heard_text": "",
+                                "tracker_engine": active_engine,
                             }
                         )
                     elif msg_type == "jump" and matcher is not None:
                         cue = matcher.jump(int(data.get("index") or 0))
-                        await websocket.send_json({"type": "cue", **cue.to_dict()})
+                        await _safe_send(
+                            {
+                                "type": "cue",
+                                **cue.to_dict(),
+                                "heard_text": "",
+                                "tracker_engine": active_engine,
+                            }
+                        )
                     elif msg_type == "transcript" and matcher is not None:
-                        cue = matcher.process_transcript(str(data.get("text") or ""))
-                        await websocket.send_json({"type": "cue", **cue.to_dict()})
+                        spoken = str(data.get("text") or "")
+                        cue = matcher.process_transcript(spoken)
+                        await _safe_send(
+                            {
+                                "type": "cue",
+                                **cue.to_dict(),
+                                "heard_text": spoken.strip(),
+                                "tracker_engine": "browser-speech",
+                            }
+                        )
                     elif msg_type == "stop":
                         break
                 elif message.get("bytes") is not None and matcher is not None:
-                    transcript = await active_teleprompter.transcribe_live_chunk(
-                        message["bytes"],
-                        language,
-                        matcher.context_hint(),
-                    )
+                    raw_audio: bytes = message["bytes"]
+                    if cloud_session is not None and not fallback_latched:
+                        if cloud_session.failed:
+                            settings = config.load_settings(include_model_status=False)
+                            if bool(settings.get("auto_fallback_to_local", True)):
+                                await _latch_cloud_fallback(
+                                    cloud_session.last_error or RuntimeError("Gemini Live disconnected")
+                                )
+                        else:
+                            try:
+                                await cloud_session.send_wav_chunk(raw_audio)
+                                continue
+                            except Exception as exc:
+                                settings = config.load_settings(include_model_status=False)
+                                if bool(settings.get("auto_fallback_to_local", True)):
+                                    await _latch_cloud_fallback(exc)
+                                else:
+                                    logger.warning("Teleprompter cloud send error: %s", exc)
+                                    continue
+
+                    try:
+                        if fallback_latched:
+                            transcript = await active_teleprompter.transcribe_local_chunk(
+                                raw_audio,
+                                language,
+                                matcher.context_hint(),
+                                allow_fallback_when_cloud=True,
+                            )
+                        else:
+                            transcript = await active_teleprompter.transcribe_live_chunk(
+                                raw_audio,
+                                language,
+                                matcher.context_hint(),
+                            )
+                    except Exception as exc:
+                        logger.warning("Teleprompter live chunk error: %s", exc)
+                        transcript = ""
                     if transcript:
-                        cue = matcher.process_transcript(transcript)
-                        await websocket.send_json({"type": "cue", **cue.to_dict()})
+                        await _process_and_send_cue(transcript, active_engine)
         except WebSocketDisconnect:
             pass
         finally:
+            ws_closed = True
+            if cloud_session is not None:
+                try:
+                    await cloud_session.close()
+                except Exception:
+                    pass
             active_teleprompter.stop_whisper_tiny()
 
     # --- Static Frontend Bundle Serving (Single Port 8810) ---

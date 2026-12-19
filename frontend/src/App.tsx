@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { AlertTriangle, RefreshCw, X } from 'lucide-react';
 import { apiClient, formatBytes } from '@/api/client';
 import { ArchiveSidebar } from '@/components/ArchiveSidebar';
 import { AskWikiView } from '@/components/AskWikiView';
@@ -19,6 +20,7 @@ import type {
   SavedNoteDetail,
   SavedNoteSummary,
   SpeakingLanguage,
+  StudioDraftEdits,
   TeleprompterOpenTarget,
 } from '@/types/api';
 
@@ -34,52 +36,152 @@ export const App: React.FC = () => {
   const [notes, setNotes] = useState<SavedNoteSummary[]>([]);
   const [selectedNote, setSelectedNote] = useState<SavedNoteDetail | null>(null);
   const [activeDraft, setActiveDraft] = useState<DraftState | null>(null);
+  const [studioEdits, setStudioEdits] = useState<StudioDraftEdits | null>(null);
   const [speakingLanguage, setSpeakingLanguage] = useState<SpeakingLanguage>('en');
   const [askWikiInitialPrompt, setAskWikiInitialPrompt] = useState('');
   const [teleprompterTarget, setTeleprompterTarget] = useState<TeleprompterOpenTarget | null>(null);
   const [globalToast, setGlobalToast] = useState<string | null>(null);
 
+  const [isRefreshingNotes, setIsRefreshingNotes] = useState(false);
+  const [syncOffline, setSyncOffline] = useState(false);
+  const [syncRetrying, setSyncRetrying] = useState(false);
+  const [syncBannerDismissed, setSyncBannerDismissed] = useState(false);
+  const retryTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+
   const refreshNotes = useCallback(async () => {
+    setIsRefreshingNotes(true);
     try {
       const list = await apiClient.listNotes();
+      if (!mountedRef.current) return;
       setNotes(list);
+      setSyncOffline(false);
+      setSyncBannerDismissed(false);
     } catch {
-      // keep existing notes if offline
+      if (!mountedRef.current) return;
+      setSyncOffline(true);
+    } finally {
+      if (mountedRef.current) setIsRefreshingNotes(false);
     }
   }, []);
 
-  const refreshAll = useCallback(async () => {
-    const [healthRes, settingsRes, notesRes, draftsRes] = await Promise.allSettled([
-      apiClient.getHealth(),
-      apiClient.getSettings(),
-      apiClient.listNotes(),
-      apiClient.listDrafts(),
-    ]);
+  const refreshHealth = useCallback(async () => {
+    try {
+      const h = await apiClient.getHealth();
+      if (mountedRef.current) setHealth(h);
+    } catch {
+      // keep last known health status
+    }
+  }, []);
 
-    if (healthRes.status === 'fulfilled') {
-      setHealth(healthRes.value);
+  const refreshSettings = useCallback(async () => {
+    try {
+      const s = await apiClient.getSettings();
+      if (mountedRef.current) setSettings(s);
+    } catch {
+      // keep last known settings
     }
-    if (settingsRes.status === 'fulfilled') {
-      const s = settingsRes.value;
-      setSettings(s);
-      setLocale(s.ui_language);
-      setSpeakingLanguage(s.speaking_language || 'en');
-      if (!s.onboarding_completed) {
-        setOnboardingOpen(true);
+  }, []);
+
+  const refreshAll = useCallback(
+    async (attempt = 0) => {
+      if (retryTimerRef.current) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
       }
-    }
-    if (notesRes.status === 'fulfilled') {
-      setNotes(notesRes.value);
-    }
-    if (draftsRes.status === 'fulfilled' && draftsRes.value.length > 0) {
-      const openDraft = draftsRes.value.find((d) => d.status !== 'finalized') ?? null;
-      if (openDraft) setActiveDraft(openDraft);
-    }
-  }, [setLocale]);
+
+      const [healthRes, settingsRes, notesRes, draftsRes] = await Promise.allSettled([
+        apiClient.getHealth(),
+        apiClient.getSettings(),
+        apiClient.listNotes(),
+        apiClient.listDrafts(),
+      ]);
+
+      if (!mountedRef.current) return;
+
+      if (healthRes.status === 'fulfilled') {
+        setHealth(healthRes.value);
+      }
+      if (settingsRes.status === 'fulfilled') {
+        const s = settingsRes.value;
+        setSettings(s);
+        setLocale(s.ui_language);
+        setSpeakingLanguage(s.speaking_language || 'en');
+        if (!s.onboarding_completed) {
+          setOnboardingOpen(true);
+        }
+      }
+      if (notesRes.status === 'fulfilled') {
+        setNotes(notesRes.value);
+      }
+      if (draftsRes.status === 'fulfilled' && draftsRes.value.length > 0) {
+        const openDraft = draftsRes.value.find((d) => d.status !== 'finalized') ?? null;
+        if (openDraft) setActiveDraft(openDraft);
+      }
+
+      const failedCore =
+        healthRes.status === 'rejected' ||
+        settingsRes.status === 'rejected' ||
+        notesRes.status === 'rejected';
+
+      if (!failedCore) {
+        setSyncOffline(false);
+        setSyncRetrying(false);
+        setSyncBannerDismissed(false);
+        return;
+      }
+
+      // Exponential backoff: 3 retries (~1s, ~2s, ~3s = ~6s total)
+      const backoffsMs = [1000, 2000, 3000];
+      if (attempt < backoffsMs.length) {
+        setSyncRetrying(true);
+        retryTimerRef.current = window.setTimeout(() => {
+          void refreshAll(attempt + 1);
+        }, backoffsMs[attempt]);
+      } else {
+        setSyncRetrying(false);
+        setSyncOffline(true);
+      }
+    },
+    [setLocale],
+  );
 
   useEffect(() => {
-    refreshAll();
+    mountedRef.current = true;
+    void refreshAll(0);
+    return () => {
+      mountedRef.current = false;
+      if (retryTimerRef.current) window.clearTimeout(retryTimerRef.current);
+    };
   }, [refreshAll]);
+
+  // Re-sync saved notes & health when user refocuses tab or returns to window
+  useEffect(() => {
+    const handleFocus = () => {
+      void refreshNotes();
+      void refreshHealth();
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshNotes();
+        void refreshHealth();
+      }
+    };
+    window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [refreshNotes, refreshHealth]);
+
+  const handleNavigate = (view: AppView) => {
+    setActiveView(view);
+    if (view === 'home') {
+      void refreshNotes();
+      void refreshHealth();
+    }
+  };
 
   const showToast = (msg: string) => {
     setGlobalToast(msg);
@@ -115,8 +217,28 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleDeleteNote = async (noteId: string) => {
+    try {
+      await apiClient.deleteNote(noteId);
+      if (selectedNote?.id === noteId) {
+        setSelectedNote(null);
+        setActiveView('home');
+      }
+      if (teleprompterTarget?.note_id === noteId) {
+        setTeleprompterTarget(null);
+      }
+      await refreshNotes();
+      showToast(t('sidebar.deletedNoteToast'));
+    } catch (err) {
+      showToast(
+        `${t('common.errorPrefix')}: ${err instanceof Error ? err.message : 'Delete failed'}`,
+      );
+    }
+  };
+
   const handleStartNewRecording = async () => {
     setActiveDraft(null);
+    setStudioEdits(null);
     setActiveView('studio');
     try {
       const created = await apiClient.createDraft(speakingLanguage);
@@ -144,6 +266,7 @@ export const App: React.FC = () => {
 
   const handleNoteFinalized = async (result: FinalizeDraftResult) => {
     setActiveDraft(null);
+    setStudioEdits(null);
     setSelectedNote(result.note);
     setActiveView('note');
     await refreshNotes();
@@ -172,7 +295,7 @@ export const App: React.FC = () => {
 
       <TopHeader
         activeView={activeView}
-        onNavigate={(view) => setActiveView(view)}
+        onNavigate={handleNavigate}
         onOpenOnboarding={() => setOnboardingOpen(true)}
         onToggleSidebar={() => setSidebarOpenMobile((o) => !o)}
         health={health}
@@ -188,9 +311,53 @@ export const App: React.FC = () => {
           onCloseMobile={() => setSidebarOpenMobile(false)}
           onSelectNote={handleSelectNote}
           onNewNote={handleStartNewRecording}
+          onRefreshNotes={() => void refreshNotes()}
+          onDeleteNote={handleDeleteNote}
+          isRefreshingNotes={isRefreshingNotes}
         />
 
         <main id="main-workspace" className="min-w-0 flex-1 overflow-y-auto">
+          {syncOffline && !syncBannerDismissed && (
+            <div
+              role="status"
+              aria-live="polite"
+              data-testid="sync-offline-banner"
+              className="mx-4 mt-4 flex flex-wrap items-center justify-between gap-2.5 rounded-[8px] border border-[#b8732a]/35 bg-[#fdf5eb] px-4 py-2.5 text-xs text-[#8f5414] sm:mx-6"
+            >
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-[#b8732a]" aria-hidden="true" />
+                <span>
+                  {syncRetrying ? t('common.syncRetrying') : t('common.syncOfflineBanner')}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSyncBannerDismissed(false);
+                    void refreshAll(0);
+                  }}
+                  disabled={syncRetrying}
+                  className="inline-flex items-center gap-1 rounded-[4px] border border-[#b8732a]/40 bg-[#ffffff] px-2.5 py-1 text-xs font-medium text-[#8f5414] hover:bg-[#fdf5eb] disabled:opacity-60"
+                >
+                  <RefreshCw
+                    className={`h-3 w-3 ${syncRetrying ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>{t('common.retry')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSyncBannerDismissed(true)}
+                  aria-label={t('common.dismiss')}
+                  className="inline-flex h-6 w-6 items-center justify-center rounded-[4px] text-[#8f5414] hover:bg-[#b8732a]/15"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          )}
+
           {globalToast && (
             <div
               role="status"
@@ -215,13 +382,18 @@ export const App: React.FC = () => {
                 setActiveView('ask-wiki');
               }}
               onOpenOnboarding={() => setOnboardingOpen(true)}
+              onRefreshNotes={() => void refreshNotes()}
+              isRefreshingNotes={isRefreshingNotes}
             />
           )}
 
           {activeView === 'studio' && (
             <StudioRecorder
               draft={activeDraft}
+              settings={settings}
               speakingLanguage={speakingLanguage}
+              persistedEdits={studioEdits}
+              onPersistedEditsChange={setStudioEdits}
               onSpeakingLanguageChange={handleSpeakingLanguageChange}
               onDraftChange={setActiveDraft}
               onNoteFinalized={handleNoteFinalized}
@@ -229,13 +401,17 @@ export const App: React.FC = () => {
                 setTeleprompterTarget(target);
                 setActiveView('teleprompter');
               }}
+              onRefreshSettings={() => void refreshSettings()}
             />
           )}
 
           {activeView === 'note' && (
             <NoteDetailView
               note={selectedNote}
-              onBack={() => setActiveView('home')}
+              onBack={() => {
+                setActiveView('home');
+                void refreshNotes();
+              }}
               onNoteUpdated={(updated) => {
                 setSelectedNote(updated);
                 refreshNotes();
@@ -280,6 +456,8 @@ export const App: React.FC = () => {
           {activeView === 'teleprompter' && (
             <TeleprompterView
               target={teleprompterTarget}
+              aiMode={settings?.ai_mode ?? 'local'}
+              teleprompterProvider={settings?.task_routing?.teleprompter?.provider}
               availableNotes={notes}
               onSelectNoteForPrompter={handleOpenTeleprompterForNote}
               onExit={() => setActiveView(selectedNote ? 'note' : 'home')}
@@ -292,6 +470,7 @@ export const App: React.FC = () => {
         isOpen={onboardingOpen}
         onClose={() => setOnboardingOpen(false)}
         settings={settings}
+        health={health}
         hardware={health?.hardware ?? null}
         onSettingsUpdated={(next) => {
           setSettings(next);

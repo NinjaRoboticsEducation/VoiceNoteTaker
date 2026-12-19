@@ -7,6 +7,7 @@ import {
   FileText,
   Mic,
   MonitorPlay,
+  RefreshCw,
   Send,
   Sparkles,
   Wand2,
@@ -25,6 +26,8 @@ interface HomeDashboardProps {
   onOpenTeleprompterForNote: (noteId: string) => void;
   onQuickAskWiki: (prompt: string) => void;
   onOpenOnboarding: () => void;
+  onRefreshNotes: () => void;
+  isRefreshingNotes?: boolean;
 }
 
 const SPEAKING_LANGUAGES: { code: SpeakingLanguage; label: string }[] = [
@@ -45,6 +48,8 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   onOpenTeleprompterForNote,
   onQuickAskWiki,
   onOpenOnboarding,
+  onRefreshNotes,
+  isRefreshingNotes = false,
 }) => {
   const { t } = useI18n();
   const [quickPrompt, setQuickPrompt] = useState('');
@@ -235,10 +240,24 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
       </div>
 
       <section className="space-y-3">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <h2 className="font-heading text-lg font-semibold text-[#1a2332]">
             {t('home.recentNotesTitle')}
           </h2>
+          <button
+            type="button"
+            onClick={onRefreshNotes}
+            disabled={isRefreshingNotes}
+            data-testid="home-refresh-notes-btn"
+            aria-label={t('common.refresh')}
+            className="hairline-border inline-flex items-center gap-1.5 rounded-[4px] bg-[#ffffff] px-2.5 py-1.5 text-xs font-medium text-[#1a2332] hover:bg-[#a8dadc]/25 disabled:opacity-60"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${isRefreshingNotes ? 'animate-spin text-[#2d8b8b]' : 'text-[#4a5b6c]'}`}
+              aria-hidden="true"
+            />
+            <span>{t('common.refresh')}</span>
+          </button>
         </div>
 
         {notes.length === 0 ? (

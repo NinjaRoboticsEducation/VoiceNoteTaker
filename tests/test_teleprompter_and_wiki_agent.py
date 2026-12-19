@@ -122,13 +122,14 @@ async def test_fastapi_endpoints_ask_wiki_and_teleprompter_ws(
         final_script="This note is not yet ingested.",
         language="en",
     )["note"]
-    await wiki_svc.ingest_note(n1["id"], router)
-
-    async def fake_generate(task: str, system_prompt: str, user_prompt: str, temperature: float = 0.2) -> str:
+    async def fake_generate(
+        task: str, system_prompt: str, user_prompt: str, temperature: float = 0.2, **_kwargs: object
+    ) -> str:
         d = n1["date"][:10]
         return f"Start with a 5-second visual payoff [Hook Ideas, {d}] and ignore [Fake Source, 2025-01-01]."
 
     monkeypatch.setattr(router, "generate_text", fake_generate)
+    await wiki_svc.ingest_note(n1["id"], router)
 
     app = create_app(
         router=router,
@@ -189,4 +190,94 @@ async def test_fastapi_endpoints_ask_wiki_and_teleprompter_ws(
             ws.send_json({"type": "jump", "index": 0})
             jumped = ws.receive_json()
             assert jumped["current_index"] == 0
+            ws.send_json({"type": "stop"})
+
+
+@pytest.mark.asyncio
+async def test_teleprompter_engine_wav_passthrough_and_invalid_fragment_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import wave
+
+    from voicenotetaker.teleprompter.engine import TeleprompterEngine, _ensure_wav_16k_bytes
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    monkeypatch.setenv("VOICENOTE_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("VOICENOTE_PIDS_DIR", str(tmp_path / ".pids"))
+
+    # Build a valid 0.1s 16 kHz mono PCM WAV
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * 1600)
+    valid_wav = buf.getvalue()
+
+    assert _ensure_wav_16k_bytes(valid_wav) == valid_wav
+    # Corrupt / headerless WebM fragment returns empty bytes instead of HTTP 400 spam
+    assert _ensure_wav_16k_bytes(b"\x1a\x45\xdf\xa3corrupt") == b""
+
+    router = HybridModelRouter(llama_url="http://127.0.0.1:1/v1", whisper_url="http://127.0.0.1:1")
+    engine = TeleprompterEngine(router)
+    monkeypatch.setattr(engine, "is_whisper_tiny_running", lambda: True)
+
+    posted: dict[str, object] = {}
+
+    class _FakeResp:
+        status_code = 200
+
+        def json(self) -> dict[str, str]:
+            return {"text": "First line on camera"}
+
+    class _FakeAsyncClient:
+        def __init__(self, timeout: float = 10.0) -> None:
+            pass
+
+        async def __aenter__(self) -> _FakeAsyncClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            pass
+
+        async def post(self, url: str, data: dict[str, str], files: dict[str, tuple[str, bytes, str]]) -> _FakeResp:
+            posted["url"] = url
+            posted["filename"] = files["file"][0]
+            posted["content_type"] = files["file"][2]
+            posted["bytes"] = files["file"][1]
+            return _FakeResp()
+
+    monkeypatch.setattr("voicenotetaker.teleprompter.engine.httpx.AsyncClient", _FakeAsyncClient)
+
+    out = await engine.transcribe_live_chunk(valid_wav, "en", "First line")
+    assert out == "First line on camera"
+    assert posted["filename"] == "chunk.wav"
+    assert posted["content_type"] == "audio/wav"
+    assert posted["bytes"] == valid_wav
+
+    # WebSocket binary WAV frame advances cue automatically
+    wiki_svc = PersonalWikiService(wiki_dir=data_dir / "notes_wiki")
+    wiki_svc.ensure_initialized()
+    app = create_app(router=router, wiki_service=wiki_svc, teleprompter_engine=engine)
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/teleprompter") as ws:
+            ws.send_json(
+                {
+                    "type": "init",
+                    "sentences": ["First line on camera.", "Second line follows."],
+                    "language": "en",
+                    "current_index": 0,
+                }
+            )
+            init_cue = ws.receive_json()
+            assert init_cue["current_index"] == 0
+            assert init_cue["next_index"] == 1
+
+            ws.send_bytes(valid_wav)
+            cue = ws.receive_json()
+            assert cue["type"] == "cue"
+            assert cue["current_index"] == 1
+            assert cue["next_index"] == 1
             ws.send_json({"type": "stop"})

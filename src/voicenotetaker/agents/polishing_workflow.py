@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
+import re
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -24,78 +26,21 @@ from google.adk.workflow.utils._workflow_hitl_utils import create_request_input_
 from google.genai import types
 
 from .. import config
+from ..audio.chunker import cleanup_chunks, split_audio_into_chunks
 from ..audio.clips import delete_draft_audio
 from ..audio.stt import transcribe_audio_file
 from ..models.router import HybridModelRouter
+from ..templates_store import BUILTIN_TEMPLATES, get_template
 from ..wiki.service import PersonalWikiService
 
 logger = logging.getLogger("voicenotetaker.polishing")
 
 APP_NAME = "VoiceNoteTaker"
 DEFAULT_USER_ID = "creator"
-
-BUILTIN_TEMPLATES: list[dict[str, Any]] = [
-    {
-        "id": "default_hook_middle_end",
-        "name": "Default (Hook -> Middle -> Ending)",
-        "description": "Balanced presentation script: Opening (Hook), Middle (Detailed Explanation), Ending (Summary).",
-        "sections": [
-            "Opening (Hook)",
-            "Middle (Detailed Explanation of Topics)",
-            "Ending (Summary)",
-        ],
-    },
-    {
-        "id": "youtube_tutorial",
-        "name": "YouTube Tutorial",
-        "description": "Step-by-step educational creator video with setup, walkthrough, pitfalls, and CTA.",
-        "sections": [
-            "Hook & Problem",
-            "Prerequisites & Setup",
-            "Step-by-Step Walkthrough",
-            "Pro Tips & Common Pitfalls",
-            "Recap & Call to Action",
-        ],
-    },
-    {
-        "id": "reporting_asset_overview",
-        "name": "Reporting / Asset Overview",
-        "description": "Clear briefing format for updates, portfolio reviews, or gear/project overviews.",
-        "sections": [
-            "Executive Summary",
-            "Key Highlights & Metrics",
-            "Detailed Breakdown",
-            "Risks & Next Steps",
-        ],
-    },
-    {
-        "id": "short_form_60s",
-        "name": "Short-Form Video (60s)",
-        "description": "Tight vertical script for YouTube Shorts, Reels, or TikTok under 60 seconds.",
-        "sections": [
-            "0-5s Pattern Interrupt Hook",
-            "5-45s Core Value Beat",
-            "45-60s Punchline & CTA",
-        ],
-    },
-    {
-        "id": "storytelling",
-        "name": "Storytelling",
-        "description": "Narrative arc built around tension, turning point, and memorable lesson.",
-        "sections": [
-            "Setting & Stakes",
-            "Inciting Challenge",
-            "Turning Point",
-            "Resolution & Takeaway",
-        ],
-    },
-    {
-        "id": "custom",
-        "name": "Custom Outline",
-        "description": "Provide your own section headings or outline structure.",
-        "sections": [],
-    },
-]
+CLEANUP_TARGET_WORDS = 800
+CLEANUP_TARGET_CJK_CHARS = 1600
+ProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
+CheckpointCallback = Callable[[str, dict[str, Any]], Awaitable[None]]
 
 LANGUAGE_LABELS = {
     "en": "English",
@@ -103,6 +48,20 @@ LANGUAGE_LABELS = {
     "zh-Hant": "Traditional Chinese (繁體中文)",
     "zh-Hans": "Simplified Chinese (简体中文)",
 }
+
+_CJK_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
+
+
+class _DeferredUnreachableLlm(BaseLlm):
+    """Placeholder BaseLlm so unused workflow nodes never trigger eager model resolution."""
+
+    model: str = "deferred-unused"
+
+    async def generate_content_async(
+        self, llm_request: LlmRequest, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+        raise RuntimeError("Deferred unused workflow model should not be invoked in this step.")
+        yield  # pragma: no cover
 
 
 def _utc_now() -> str:
@@ -112,10 +71,113 @@ def _utc_now() -> str:
 def _template_sections_text(template_id: str, custom_outline: str = "") -> str:
     if template_id == "custom" and custom_outline.strip():
         return custom_outline.strip()
-    for tpl in BUILTIN_TEMPLATES:
-        if tpl["id"] == template_id and tpl["sections"]:
-            return "\n".join(f"- {sec}" for sec in tpl["sections"])
-    return "\n".join(f"- {sec}" for sec in BUILTIN_TEMPLATES[0]["sections"])
+    tpl = get_template(template_id)
+    if tpl and tpl.get("sections"):
+        return "\n".join(f"- {sec}" for sec in tpl["sections"])
+    default_tpl = get_template("default_hook_middle_end")
+    sections = default_tpl["sections"] if default_tpl and default_tpl.get("sections") else BUILTIN_TEMPLATES[0]["sections"]
+    return "\n".join(f"- {sec}" for sec in sections)
+
+
+def split_text_into_segments(
+    text: str,
+    *,
+    target_words: int = CLEANUP_TARGET_WORDS,
+    target_cjk_chars: int = CLEANUP_TARGET_CJK_CHARS,
+) -> list[str]:
+    """Splits long transcripts into ~800-word (or ~1600-CJK-char) segments at paragraph/sentence boundaries."""
+    cleaned = text.strip()
+    if not cleaned:
+        return []
+
+    cjk_count = len(_CJK_CHAR_RE.findall(cleaned))
+    is_cjk_dominant = cjk_count > max(40, len(cleaned) // 3)
+
+    if is_cjk_dominant:
+        if len(cleaned) <= target_cjk_chars:
+            return [cleaned]
+        units = re.split(r"(\n\n+|(?<=[。！？!?]))", cleaned)
+        segments: list[str] = []
+        buf = ""
+        for piece in units:
+            if not piece:
+                continue
+            if buf and len(buf) + len(piece) > target_cjk_chars:
+                segments.append(buf.strip())
+                buf = piece
+            else:
+                buf += piece
+        if buf.strip():
+            segments.append(buf.strip())
+        return segments or [cleaned]
+
+    words = cleaned.split()
+    if len(words) <= target_words:
+        return [cleaned]
+
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", cleaned) if p.strip()]
+    segments = []
+    current_parts: list[str] = []
+    current_words = 0
+
+    for para in paragraphs:
+        para_words = para.split()
+        if len(para_words) > target_words:
+            # Flush pending paragraphs first, then split oversized paragraph by sentence/words.
+            if current_parts:
+                segments.append("\n\n".join(current_parts).strip())
+                current_parts = []
+                current_words = 0
+            sentences = re.split(r"(?<=[.!?])\s+", para)
+            sent_buf: list[str] = []
+            sent_words = 0
+            for sent in sentences:
+                sw = len(sent.split())
+                if sent_buf and sent_words + sw > target_words:
+                    segments.append(" ".join(sent_buf).strip())
+                    sent_buf = [sent]
+                    sent_words = sw
+                else:
+                    sent_buf.append(sent)
+                    sent_words += sw
+            if sent_buf:
+                # Hard-slice if a single sentence still exceeds target_words significantly
+                joined = " ".join(sent_buf).strip()
+                jwords = joined.split()
+                for start in range(0, len(jwords), target_words):
+                    segments.append(" ".join(jwords[start : start + target_words]).strip())
+            continue
+
+        if current_parts and current_words + len(para_words) > target_words:
+            segments.append("\n\n".join(current_parts).strip())
+            current_parts = [para]
+            current_words = len(para_words)
+        else:
+            current_parts.append(para)
+            current_words += len(para_words)
+
+    if current_parts:
+        segments.append("\n\n".join(current_parts).strip())
+    return segments or [cleaned]
+
+
+def _build_cleanup_prompt(lang: str, raw_transcript: str) -> str:
+    lang_label = LANGUAGE_LABELS.get(lang, lang)
+    return (
+        f"Language: {lang_label} ({lang}).\n"
+        "Clean up the following stitched voice transcript. Remove filler words (um, uh, ah, あの, えっと, 那個, 然後), "
+        "fix speech-to-text typos and punctuation, and keep 100% of the speaker's original ideas, facts, and tone.\n"
+        "Return ONLY the cleaned draft text in the same language and script.\n\n"
+        f"Raw Transcript:\n{raw_transcript}"
+    )
+
+
+def _extract_response_text(resp: LlmResponse) -> str:
+    content = getattr(resp, "content", None)
+    if not content:
+        return ""
+    parts = getattr(content, "parts", None) or []
+    return "".join(str(p.text) for p in parts if getattr(p, "text", None))
 
 
 def _before_polishing_agent(callback_context: CallbackContext) -> types.Content | None:
@@ -131,24 +193,6 @@ def _after_polishing_agent(callback_context: CallbackContext) -> types.Content |
     trace = list(callback_context.state.get("agent_trace") or [])
     trace.append({"agent": callback_context.agent_name, "event": "complete", "at": _utc_now()})
     callback_context.state["agent_trace"] = trace[-20:]
-    return None
-
-
-def _cleanup_before_model(
-    callback_context: CallbackContext, llm_request: LlmRequest
-) -> LlmResponse | None:
-    """Injects the raw transcript cleanly into the LLM request without curly-brace template risk."""
-    lang = str(callback_context.state.get("speaking_language") or "en")
-    raw_transcript = str(callback_context.state.get("stage1_raw_transcript") or "")
-    lang_label = LANGUAGE_LABELS.get(lang, lang)
-    prompt = (
-        f"Language: {lang_label} ({lang}).\n"
-        "Clean up the following stitched voice transcript. Remove filler words (um, uh, ah, あの, えっと, 那個, 然後), "
-        "fix speech-to-text typos and punctuation, and keep 100% of the speaker's original ideas, facts, and tone.\n"
-        "Return ONLY the cleaned draft text in the same language and script.\n\n"
-        f"Raw Transcript:\n{raw_transcript}"
-    )
-    llm_request.contents = [types.Content(role="user", parts=[types.Part(text=prompt)])]
     return None
 
 
@@ -173,69 +217,400 @@ def _structure_before_model(
     return None
 
 
+async def _invoke_transcribe(
+    audio_path: Path,
+    language: str,
+    router: HybridModelRouter,
+    *,
+    provider_override: str | None = None,
+    notice_cb: ProgressCallback | None = None,
+) -> str:
+    """Calls transcribe_audio_file, gracefully supporting simpler test monkeypatches."""
+    sig = inspect.signature(transcribe_audio_file)
+    kwargs: dict[str, Any] = {}
+    if "provider_override" in sig.parameters:
+        kwargs["provider_override"] = provider_override
+    if "notice_cb" in sig.parameters:
+        kwargs["notice_cb"] = notice_cb
+    return await transcribe_audio_file(audio_path, language, router, **kwargs)
+
+
 def build_polishing_workflow(
     router: HybridModelRouter,
     wiki_service: PersonalWikiService,
     *,
     cleanup_model: BaseLlm | None = None,
     structure_model: BaseLlm | None = None,
+    resolve_cleanup_model: bool = True,
+    resolve_structure_model: bool = True,
+    provider_override: str | None = None,
+    progress_emitter: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
+    checkpoint_emitter: CheckpointCallback | None = None,
 ) -> Workflow:
-    """Builds the ADK 2.x resumable multi-clip voice note polishing Workflow graph."""
+    """Builds the ADK 2.x resumable multi-clip voice note polishing Workflow graph.
+
+    Supports lazy per-step model resolution so Stage 1 Local / Stage 2 Cloud never crashes
+    when the unused stage's provider key is missing.
+    """
+
+    async def _emit_progress(ctx: Context, payload: dict[str, Any]) -> None:
+        if progress_emitter is None:
+            return
+        draft_obj = ctx.state.get("draft") or {}
+        did = str(draft_obj.get("draft_id") or "")
+        if did:
+            await progress_emitter(did, payload)
+
+    async def _emit_notice(ctx: Context, notice_payload: dict[str, Any]) -> None:
+        await _emit_progress(ctx, {"event": "notice", **notice_payload})
+
+    async def _checkpoint(ctx: Context, delta: dict[str, Any]) -> None:
+        if checkpoint_emitter is None:
+            return
+        draft_obj = ctx.state.get("draft") or {}
+        did = str(draft_obj.get("draft_id") or "")
+        if did:
+            await checkpoint_emitter(did, delta)
+
+    def _make_notice_cb() -> ProgressCallback | None:
+        if progress_emitter is None:
+            return None
+
+        async def _forward_notice(payload: dict[str, Any]) -> None:
+            did = _active_draft_id[0]
+            if did:
+                await progress_emitter(did, payload)
+
+        return _forward_notice
+
+    def _resolve_cleanup_llm() -> BaseLlm:
+        if cleanup_model is not None:
+            return cleanup_model
+        if not resolve_cleanup_model:
+            return _DeferredUnreachableLlm()
+        return router.get_resilient_adk_model(
+            "cleanup",
+            provider_override=provider_override,
+            notice_cb=_make_notice_cb(),
+        )
+
+    def _resolve_structure_llm() -> BaseLlm:
+        if structure_model is not None:
+            return structure_model
+        if not resolve_structure_model:
+            return _DeferredUnreachableLlm()
+        return router.get_resilient_adk_model(
+            "structuring",
+            provider_override=provider_override,
+            notice_cb=_make_notice_cb(),
+        )
+
+    _active_draft_id: list[str] = [""]
 
     @node
     async def prepare_clips(ctx: Context, node_input: Any) -> dict[str, Any]:
         draft = dict(ctx.state.get("draft") or {})
+        _active_draft_id[0] = str(draft.get("draft_id") or "")
         clips = list(draft.get("clips") or [])
         clips.sort(key=lambda c: int(c.get("order", 0)))
         if not clips and not str(ctx.state.get("stage1_raw_transcript") or "").strip():
             raise ValueError("No voice clips recorded for this draft.")
+        ordered_meta: list[dict[str, Any]] = []
         verified_paths: list[str] = []
-        for clip in clips:
+        for idx, clip in enumerate(clips):
             clip_path = Path(str(clip.get("path") or ""))
             if not clip_path.is_file():
                 raise FileNotFoundError(f"Audio clip missing on disk: {clip.get('filename')}")
+            size_bytes = int(clip.get("size_bytes") or clip_path.stat().st_size)
+            clip_id = str(clip.get("clip_id") or f"clip-{idx}")
+            ordered_meta.append(
+                {
+                    "clip_id": clip_id,
+                    "filename": str(clip.get("filename") or clip_path.name),
+                    "path": str(clip_path),
+                    "size_bytes": size_bytes,
+                }
+            )
             verified_paths.append(str(clip_path))
         ctx.state["ordered_clip_paths"] = verified_paths
+        ctx.state["ordered_clips_meta"] = ordered_meta
         ctx.state["speaking_language"] = str(draft.get("speaking_language") or "en")
+        await _emit_progress(
+            ctx,
+            {
+                "stage": "preparing",
+                "pct": 8,
+                "message": f"Preparing {len(verified_paths)} audio clip(s)...",
+            },
+        )
         return {"clip_count": len(verified_paths)}
 
     @node
     async def transcribe_clips(ctx: Context, node_input: Any) -> dict[str, Any]:
-        clip_paths = list(ctx.state.get("ordered_clip_paths") or [])
+        draft = dict(ctx.state.get("draft") or {})
+        _active_draft_id[0] = str(draft.get("draft_id") or "")
+        clips_meta = list(ctx.state.get("ordered_clips_meta") or [])
+        if not clips_meta:
+            raw_paths = list(ctx.state.get("ordered_clip_paths") or [])
+            for idx, rp in enumerate(raw_paths):
+                p = Path(rp)
+                clips_meta.append(
+                    {
+                        "clip_id": p.stem or f"clip-{idx}",
+                        "filename": p.name,
+                        "path": str(p),
+                        "size_bytes": p.stat().st_size if p.is_file() else 0,
+                    }
+                )
+
         lang = str(ctx.state.get("speaking_language") or "en")
-        if clip_paths:
-            parts: list[str] = []
-            for raw_path in clip_paths:
-                text = await transcribe_audio_file(Path(raw_path), lang, router)
-                if text:
-                    parts.append(text.strip())
-            stitched = "\n\n".join(parts).strip()
+        chunk_cache: dict[str, str] = dict(ctx.state.get("chunk_transcripts") or {})
+
+        if clips_meta:
+            # Expand every clip into <=180s chunks upfront so progress counts are accurate.
+            plan: list[tuple[dict[str, Any], Any]] = []
+            all_chunks_for_cleanup: list[Any] = []
+            try:
+                for clip in clips_meta:
+                    clip_path = Path(str(clip["path"]))
+                    chunks = split_audio_into_chunks(clip_path, max_chunk_seconds=180.0)
+                    all_chunks_for_cleanup.extend(chunks)
+                    for ch in chunks:
+                        plan.append((clip, ch))
+
+                total_chunks = len(plan)
+                clip_parts_map: dict[str, list[str]] = {}
+                clip_order: list[str] = []
+
+                async def _notice_proxy(payload: dict[str, Any]) -> None:
+                    await _emit_notice(ctx, payload)
+
+                for flat_idx, (clip, ch) in enumerate(plan):
+                    clip_id = str(clip["clip_id"])
+                    if clip_id not in clip_parts_map:
+                        clip_parts_map[clip_id] = []
+                        clip_order.append(clip_id)
+
+                    size_bytes = int(clip.get("size_bytes") or 0)
+                    cache_key = f"{clip_id}:{ch.index}:{size_bytes}"
+                    pct = 12 + int((flat_idx / max(1, total_chunks)) * 46)
+
+                    cached = chunk_cache.get(cache_key)
+                    if isinstance(cached, str) and cached.strip():
+                        clip_parts_map[clip_id].append(cached.strip())
+                        await _emit_progress(
+                            ctx,
+                            {
+                                "stage": "transcribing",
+                                "pct": pct,
+                                "chunk_index": flat_idx + 1,
+                                "chunk_total": total_chunks,
+                                "cached": True,
+                                "message": f"Reusing cached transcript chunk {flat_idx + 1} of {total_chunks}...",
+                            },
+                        )
+                        continue
+
+                    await _emit_progress(
+                        ctx,
+                        {
+                            "stage": "transcribing",
+                            "pct": pct,
+                            "chunk_index": flat_idx + 1,
+                            "chunk_total": total_chunks,
+                            "cached": False,
+                            "message": f"Transcribing chunk {flat_idx + 1} of {total_chunks} ({clip['filename']})...",
+                        },
+                    )
+                    text = await _invoke_transcribe(
+                        ch.path,
+                        lang,
+                        router,
+                        provider_override=provider_override,
+                        notice_cb=_notice_proxy,
+                    )
+                    clean_chunk_text = text.strip()
+                    if clean_chunk_text:
+                        clip_parts_map[clip_id].append(clean_chunk_text)
+                        chunk_cache[cache_key] = clean_chunk_text
+                        ctx.state["chunk_transcripts"] = dict(chunk_cache)
+                        # Durable per-chunk checkpoint directly into sessions.db so retries skip completed chunks.
+                        await _checkpoint(ctx, {"chunk_transcripts": dict(chunk_cache)})
+
+                stitched_clips = [
+                    " ".join(clip_parts_map[cid]).strip()
+                    for cid in clip_order
+                    if any(p.strip() for p in clip_parts_map[cid])
+                ]
+                stitched = "\n\n".join(stitched_clips).strip()
+                if not stitched:
+                    raise ValueError("No spoken speech was detected in the recorded audio clips.")
+            finally:
+                cleanup_chunks(all_chunks_for_cleanup)
         else:
             stitched = str(ctx.state.get("stage1_raw_transcript") or "").strip()
+
+        ctx.state["chunk_transcripts"] = dict(chunk_cache)
         ctx.state["stage1_raw_transcript"] = stitched
-        draft = dict(ctx.state.get("draft") or {})
         draft["stage1_raw_transcript"] = stitched
         draft["updated_at"] = _utc_now()
         ctx.state["draft"] = draft
+        await _checkpoint(
+            ctx,
+            {
+                "chunk_transcripts": dict(chunk_cache),
+            },
+        )
+        await _emit_progress(
+            ctx,
+            {
+                "stage": "cleaning",
+                "pct": 60,
+                "message": "Cleaning transcript with AI...",
+            },
+        )
         return {"raw_transcript": stitched}
 
-    cleanup_agent = LlmAgent(
-        name="cleanup_agent",
-        model=cleanup_model or router.get_adk_model("cleanup"),
-        instruction=(
-            "You are a careful script editor. Clean voice transcripts while preserving 100% of the creator's meaning, "
-            "wording style, and target language/script."
-        ),
-        output_key="stage1_cleaned_draft",
-        before_agent_callback=_before_polishing_agent,
-        after_agent_callback=_after_polishing_agent,
-        before_model_callback=_cleanup_before_model,
-    )
+    resolved_cleanup_llm = _resolve_cleanup_llm()
+
+    @node
+    async def cleanup_segments(ctx: Context, node_input: Any) -> dict[str, Any]:
+        """Runs Stage 1 cleanup in ~800-word checkpointed streaming segments."""
+        draft = dict(ctx.state.get("draft") or {})
+        _active_draft_id[0] = str(draft.get("draft_id") or "")
+        lang = str(ctx.state.get("speaking_language") or "en")
+        raw_transcript = str(
+            ctx.state.get("stage1_raw_transcript") or draft.get("stage1_raw_transcript") or ""
+        ).strip()
+        if not raw_transcript:
+            ctx.state["stage1_cleaned_draft"] = ""
+            return {"cleaned_draft": ""}
+
+        trace = list(ctx.state.get("agent_trace") or [])
+        trace.append({"agent": "cleanup_agent", "event": "start", "at": _utc_now()})
+        ctx.state["agent_trace"] = trace[-20:]
+
+        segments = split_text_into_segments(raw_transcript)
+        cached_raw_len = ctx.state.get("cleaned_segments_source_len")
+        cached_segments: dict[str, str] = (
+            dict(ctx.state.get("cleaned_segments") or {})
+            if cached_raw_len == len(raw_transcript)
+            else {}
+        )
+
+        total_segs = len(segments)
+        cleaned_parts: list[str] = []
+
+        for idx, segment_text in enumerate(segments):
+            seg_key = str(idx)
+            pct = 62 + int((idx / max(1, total_segs)) * 30)
+            existing = cached_segments.get(seg_key)
+            if isinstance(existing, str) and existing.strip():
+                cleaned_parts.append(existing.strip())
+                await _emit_progress(
+                    ctx,
+                    {
+                        "stage": "cleaning",
+                        "pct": pct,
+                        "segment_index": idx + 1,
+                        "segment_total": total_segs,
+                        "cached": True,
+                        "message": f"Reusing cleaned segment {idx + 1} of {total_segs}...",
+                    },
+                )
+                continue
+
+            await _emit_progress(
+                ctx,
+                {
+                    "stage": "cleaning",
+                    "pct": pct,
+                    "segment_index": idx + 1,
+                    "segment_total": total_segs,
+                    "message": (
+                        f"Cleaning segment {idx + 1} of {total_segs}..."
+                        if total_segs > 1
+                        else "Cleaning transcript with AI..."
+                    ),
+                },
+            )
+            prompt = _build_cleanup_prompt(lang, segment_text)
+            llm_request = LlmRequest(
+                model=getattr(resolved_cleanup_llm, "model", ""),
+                contents=[types.Content(role="user", parts=[types.Part(text=prompt)])],
+                config=types.GenerateContentConfig(
+                    system_instruction=(
+                        "You are a careful script editor. Clean voice transcripts while preserving "
+                        "100% of the creator's meaning, wording style, and target language/script."
+                    ),
+                    temperature=0.2,
+                ),
+            )
+
+            partial_chunks: list[str] = []
+            final_text = ""
+            async for resp in resolved_cleanup_llm.generate_content_async(llm_request, stream=True):
+                chunk_text = _extract_response_text(resp)
+                if not chunk_text:
+                    continue
+                if getattr(resp, "partial", False):
+                    partial_chunks.append(chunk_text)
+                    await _emit_progress(
+                        ctx,
+                        {
+                            "event": "token",
+                            "text": chunk_text,
+                        },
+                    )
+                else:
+                    final_text = chunk_text
+                    if not partial_chunks:
+                        await _emit_progress(
+                            ctx,
+                            {
+                                "event": "token",
+                                "text": chunk_text,
+                            },
+                        )
+
+            seg_output = (final_text or "".join(partial_chunks)).strip()
+            if not seg_output:
+                raise RuntimeError(
+                    "AI cleanup model returned an empty draft. Check your Local LLM or Gemini API settings."
+                )
+            if idx < total_segs - 1:
+                await _emit_progress(ctx, {"event": "token", "text": "\n\n"})
+
+            cached_segments[seg_key] = seg_output
+            cleaned_parts.append(seg_output)
+            ctx.state["cleaned_segments"] = dict(cached_segments)
+            ctx.state["cleaned_segments_source_len"] = len(raw_transcript)
+            await _checkpoint(
+                ctx,
+                {
+                    "cleaned_segments": dict(cached_segments),
+                    "cleaned_segments_source_len": len(raw_transcript),
+                },
+            )
+
+        cleaned_draft = "\n\n".join(cleaned_parts).strip()
+        ctx.state["stage1_cleaned_draft"] = cleaned_draft
+        trace = list(ctx.state.get("agent_trace") or [])
+        trace.append({"agent": "cleanup_agent", "event": "complete", "at": _utc_now()})
+        ctx.state["agent_trace"] = trace[-20:]
+        return {"cleaned_draft": cleaned_draft}
 
     @node(rerun_on_resume=True)
     async def stage1_review_gate(ctx: Context, node_input: Any) -> AsyncGenerator[RequestInput, None]:
         draft = dict(ctx.state.get("draft") or {})
-        cleaned = str(ctx.state.get("stage1_cleaned_draft") or draft.get("stage1_raw_transcript") or "").strip()
+        _active_draft_id[0] = str(draft.get("draft_id") or "")
+        raw_transcript = str(
+            ctx.state.get("stage1_raw_transcript") or draft.get("stage1_raw_transcript") or ""
+        ).strip()
+        ai_cleaned = str(ctx.state.get("stage1_cleaned_draft") or "").strip()
+        if raw_transcript and not ai_cleaned:
+            raise RuntimeError("AI cleanup model returned an empty draft. Check your Local LLM or Gemini API settings.")
+        cleaned = ai_cleaned or raw_transcript
         draft["stage1_cleaned_draft"] = cleaned
         draft["status"] = "awaiting_stage1_review"
         draft["updated_at"] = _utc_now()
@@ -280,7 +655,7 @@ def build_polishing_workflow(
 
     structure_agent = LlmAgent(
         name="structure_agent",
-        model=structure_model or router.get_adk_model("structuring"),
+        model=_resolve_structure_llm(),
         instruction=(
             "You are a presentation script coach. Reorganize drafts into clear spoken presentation scripts "
             "following the requested section outline without dropping factual details."
@@ -294,6 +669,7 @@ def build_polishing_workflow(
     @node(rerun_on_resume=True)
     async def stage2_review_gate(ctx: Context, node_input: Any) -> AsyncGenerator[RequestInput, None]:
         draft = dict(ctx.state.get("draft") or {})
+        _active_draft_id[0] = str(draft.get("draft_id") or "")
         structured = str(ctx.state.get("stage2_structured_script") or "").strip()
         draft["stage2_structured_script"] = structured
         draft["status"] = "awaiting_stage2_review"
@@ -367,8 +743,8 @@ def build_polishing_workflow(
         edges=[
             (START, prepare_clips),
             (prepare_clips, transcribe_clips),
-            (transcribe_clips, cleanup_agent),
-            (cleanup_agent, stage1_review_gate),
+            (transcribe_clips, cleanup_segments),
+            (cleanup_segments, stage1_review_gate),
             (stage1_review_gate, {"save_direct": finalize_and_save_raw, "structure": structure_agent}),
             (structure_agent, stage2_review_gate),
             (stage2_review_gate, {"confirm": finalize_and_save_raw, "retry_template": structure_agent}),
@@ -394,6 +770,13 @@ class PolishingWorkflowService:
         self._cleanup_model = cleanup_model
         self._structure_model = structure_model
         self._session_services: dict[str, DatabaseSessionService] = {}
+        self._progress_callbacks: dict[str, ProgressCallback] = {}
+        self._pending_checkpoints: dict[str, dict[str, Any]] = {}
+
+    async def _dispatch_progress(self, draft_id: str, payload: dict[str, Any]) -> None:
+        cb = self._progress_callbacks.get(draft_id)
+        if cb is not None:
+            await cb(payload)
 
     def _db_path(self) -> Path:
         path = self._explicit_db_path or config.get_sessions_db_path()
@@ -408,12 +791,23 @@ class PolishingWorkflowService:
             )
         return self._session_services[db_path]
 
-    def _build_runner(self) -> Runner:
+    def _build_runner(
+        self,
+        *,
+        resolve_cleanup_model: bool = True,
+        resolve_structure_model: bool = True,
+        provider_override: str | None = None,
+    ) -> Runner:
         workflow = build_polishing_workflow(
             self.router,
             self.wiki_service,
             cleanup_model=self._cleanup_model,
             structure_model=self._structure_model,
+            resolve_cleanup_model=resolve_cleanup_model,
+            resolve_structure_model=resolve_structure_model,
+            provider_override=provider_override,
+            progress_emitter=self._dispatch_progress,
+            checkpoint_emitter=self._checkpoint_session_state,
         )
         adk_app = App(
             name=APP_NAME,
@@ -421,6 +815,37 @@ class PolishingWorkflowService:
             resumability_config=ResumabilityConfig(is_resumable=True),
         )
         return Runner(app=adk_app, session_service=self._session_service())
+
+    async def _checkpoint_session_state(self, session_id: str, state_delta: dict[str, Any]) -> None:
+        """Buffers per-chunk checkpoints during active ADK runs to avoid StaleSessionError,
+        and mirrors them atomically to a draft sidecar JSON file for crash durability."""
+        import json
+
+        pending = self._pending_checkpoints.setdefault(session_id, {})
+        pending.update(state_delta)
+        try:
+            cache_dir = config.get_temp_audio_dir() / session_id
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            cache_file = cache_dir / "workflow_checkpoint.json"
+            tmp_file = cache_dir / "workflow_checkpoint.json.tmp"
+            serializable = {
+                k: v for k, v in pending.items() if k in {"chunk_transcripts", "cleaned_segments", "cleaned_segments_source_len"}
+            }
+            if serializable:
+                tmp_file.write_text(json.dumps(serializable, ensure_ascii=False), encoding="utf-8")
+                tmp_file.replace(cache_file)
+        except OSError:
+            pass
+
+    async def _flush_checkpoints(self, session_id: str) -> None:
+        """Flushes buffered checkpoints into sessions.db after the ADK Runner finishes or errors."""
+        delta = self._pending_checkpoints.pop(session_id, None)
+        if not delta:
+            return
+        try:
+            await self._set_session_state(session_id, delta)
+        except Exception as exc:
+            logger.warning("Failed to flush workflow checkpoint to sessions.db for %s: %s", session_id, exc)
 
     @staticmethod
     def _serialize_draft(session_state: dict[str, Any]) -> dict[str, Any]:
@@ -628,25 +1053,66 @@ class PolishingWorkflowService:
         raise FileNotFoundError(f"Clip '{clip_id}' not found.")
 
     async def refine(
-        self, draft_id: str, *, speaking_language: str | None = None
+        self,
+        draft_id: str,
+        *,
+        speaking_language: str | None = None,
+        provider_override: str | None = None,
+        progress_cb: ProgressCallback | None = None,
     ) -> dict[str, Any]:
-        """Runs ADK Workflow Stage 1: prepare_clips -> transcribe_clips -> cleanup_agent -> RequestInput #1."""
+        """Runs ADK Workflow Stage 1: prepare_clips -> transcribe_clips -> cleanup_segments -> RequestInput #1."""
         if speaking_language:
             await self.update_draft(draft_id, {"speaking_language": speaking_language})
 
-        runner = self._build_runner()
+        # Merge any crash-durable sidecar checkpoint into sessions.db before Runner loads session.
+        cache_file = config.get_temp_audio_dir() / draft_id / "workflow_checkpoint.json"
+        if cache_file.is_file():
+            try:
+                import json
+
+                sidecar = json.loads(cache_file.read_text(encoding="utf-8"))
+                if isinstance(sidecar, dict):
+                    raw_state = await self.get_raw_draft_state(draft_id)
+                    merge_delta: dict[str, Any] = {}
+                    sc_chunks = sidecar.get("chunk_transcripts")
+                    if isinstance(sc_chunks, dict) and sc_chunks:
+                        merged_chunks = {**sc_chunks, **dict(raw_state.get("chunk_transcripts") or {})}
+                        if merged_chunks != (raw_state.get("chunk_transcripts") or {}):
+                            merge_delta["chunk_transcripts"] = merged_chunks
+                    sc_segs = sidecar.get("cleaned_segments")
+                    if isinstance(sc_segs, dict) and sc_segs and not raw_state.get("cleaned_segments"):
+                        merge_delta["cleaned_segments"] = sc_segs
+                        if sidecar.get("cleaned_segments_source_len") is not None:
+                            merge_delta["cleaned_segments_source_len"] = sidecar["cleaned_segments_source_len"]
+                    if merge_delta:
+                        await self._set_session_state(draft_id, merge_delta)
+            except Exception:
+                pass
+
+        if progress_cb is not None:
+            self._progress_callbacks[draft_id] = progress_cb
+        # Lazy model resolution: only resolve cleanup model during Stage 1 refine.
+        runner = self._build_runner(
+            resolve_cleanup_model=True,
+            resolve_structure_model=False,
+            provider_override=provider_override,
+        )
         invocation_id: str | None = None
         interrupt_id: str | None = None
 
-        async for ev in runner.run_async(
-            user_id=DEFAULT_USER_ID,
-            session_id=draft_id,
-            new_message=types.Content(role="user", parts=[types.Part(text="refine")]),
-        ):
-            if ev.invocation_id:
-                invocation_id = ev.invocation_id
-            if ev.long_running_tool_ids:
-                interrupt_id = next(iter(ev.long_running_tool_ids))
+        try:
+            async for ev in runner.run_async(
+                user_id=DEFAULT_USER_ID,
+                session_id=draft_id,
+                new_message=types.Content(role="user", parts=[types.Part(text="refine")]),
+            ):
+                if ev.invocation_id:
+                    invocation_id = ev.invocation_id
+                if ev.long_running_tool_ids:
+                    interrupt_id = next(iter(ev.long_running_tool_ids))
+        finally:
+            self._progress_callbacks.pop(draft_id, None)
+            await self._flush_checkpoints(draft_id)
 
         await self._set_session_state(
             draft_id,
@@ -664,6 +1130,8 @@ class PolishingWorkflowService:
         cleaned_draft: str,
         template_id: str = "default_hook_middle_end",
         custom_outline: str = "",
+        provider_override: str | None = None,
+        progress_cb: ProgressCallback | None = None,
     ) -> dict[str, Any]:
         """Resumes ADK Workflow past RequestInput #1 (or loops Stage 2) into structure_agent -> RequestInput #2."""
         state = await self.get_raw_draft_state(draft_id)
@@ -680,22 +1148,40 @@ class PolishingWorkflowService:
             "custom_outline": custom_outline,
         }
 
-        runner = self._build_runner()
+        if progress_cb is not None:
+            self._progress_callbacks[draft_id] = progress_cb
+            await progress_cb(
+                {
+                    "stage": "structuring",
+                    "pct": 25,
+                    "message": "Structuring presentation script with AI...",
+                }
+            )
+        # Lazy model resolution: only resolve structuring model during Stage 2 structure.
+        runner = self._build_runner(
+            resolve_cleanup_model=False,
+            resolve_structure_model=True,
+            provider_override=provider_override,
+        )
         next_inv_id = inv_id
         next_int_id: str | None = None
-        async for ev in runner.run_async(
-            user_id=DEFAULT_USER_ID,
-            session_id=draft_id,
-            invocation_id=str(inv_id),
-            new_message=types.Content(
-                role="user",
-                parts=[create_request_input_response(str(int_id), payload)],
-            ),
-        ):
-            if ev.invocation_id:
-                next_inv_id = ev.invocation_id
-            if ev.long_running_tool_ids:
-                next_int_id = next(iter(ev.long_running_tool_ids))
+        try:
+            async for ev in runner.run_async(
+                user_id=DEFAULT_USER_ID,
+                session_id=draft_id,
+                invocation_id=str(inv_id),
+                new_message=types.Content(
+                    role="user",
+                    parts=[create_request_input_response(str(int_id), payload)],
+                ),
+            ):
+                if ev.invocation_id:
+                    next_inv_id = ev.invocation_id
+                if ev.long_running_tool_ids:
+                    next_int_id = next(iter(ev.long_running_tool_ids))
+        finally:
+            self._progress_callbacks.pop(draft_id, None)
+            await self._flush_checkpoints(draft_id)
 
         await self._set_session_state(
             draft_id,
@@ -733,7 +1219,11 @@ class PolishingWorkflowService:
                 "tags": tags or draft.get("tags") or [],
                 "summary": summary or draft.get("summary") or "",
             }
-            runner = self._build_runner()
+            # Lazy model resolution: finalize resolves NO LLM models at all.
+            runner = self._build_runner(
+                resolve_cleanup_model=False,
+                resolve_structure_model=False,
+            )
             async for _ev in runner.run_async(
                 user_id=DEFAULT_USER_ID,
                 session_id=draft_id,

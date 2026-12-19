@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   FlipHorizontal2,
   Mic,
   MicOff,
@@ -10,14 +11,76 @@ import {
 import { apiClient } from '@/api/client';
 import { useI18n } from '@/i18n';
 import type {
+  AIMode,
   SpeakingLanguage,
-  TeleprompterCueMessage,
   TeleprompterOpenTarget,
   TeleprompterSentence,
+  TeleprompterWsMessage,
 } from '@/types/api';
+
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+}
+
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  length: number;
+  [index: number]: SpeechRecognitionAlternativeLike;
+}
+
+interface SpeechRecognitionEventLike {
+  resultIndex: number;
+  results: {
+    length: number;
+    [index: number]: SpeechRecognitionResultLike;
+  };
+}
+
+interface SpeechRecognitionErrorEventLike {
+  error: string;
+}
+
+interface SpeechRecognitionLike {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null;
+  onend: (() => void) | null;
+  start(): void;
+  stop(): void;
+  abort(): void;
+}
+
+type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
+
+function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
+  if (typeof window === 'undefined') return null;
+  const win = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionCtor;
+    webkitSpeechRecognition?: SpeechRecognitionCtor;
+  };
+  return win.SpeechRecognition ?? win.webkitSpeechRecognition ?? null;
+}
+
+function toBcp47(lang: SpeakingLanguage): string {
+  switch (lang) {
+    case 'ja':
+      return 'ja-JP';
+    case 'zh-Hant':
+      return 'zh-TW';
+    case 'zh-Hans':
+      return 'zh-CN';
+    case 'en':
+    default:
+      return 'en-US';
+  }
+}
 
 interface TeleprompterViewProps {
   target: TeleprompterOpenTarget | null;
+  aiMode?: AIMode;
+  teleprompterProvider?: 'local' | 'gemini';
   availableNotes?: { id: string; title: string; date: string; language: SpeakingLanguage }[];
   onSelectNoteForPrompter?: (noteId: string) => void;
   onExit: () => void;
@@ -42,20 +105,91 @@ function splitSentencesLocal(text: string): TeleprompterSentence[] {
   return rawParts.map((t, index) => ({ index, text: t }));
 }
 
+function downsampleTo16k(input: Float32Array, inputSampleRate: number): Float32Array {
+  const targetRate = 16000;
+  if (inputSampleRate === targetRate) {
+    return input;
+  }
+  const ratio = inputSampleRate / targetRate;
+  const outputLength = Math.max(1, Math.round(input.length / ratio));
+  const result = new Float32Array(outputLength);
+  for (let i = 0; i < outputLength; i++) {
+    const pos = i * ratio;
+    const left = Math.floor(pos);
+    const right = Math.min(input.length - 1, left + 1);
+    const frac = pos - left;
+    result[i] = input[left] * (1 - frac) + input[right] * frac;
+  }
+  return result;
+}
+
+function encodeWav16kMono(samples: Float32Array): ArrayBuffer {
+  const buffer = new ArrayBuffer(44 + samples.length * 2);
+  const view = new DataView(buffer);
+  const writeString = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  writeString(0, 'RIFF');
+  view.setUint32(4, 36 + samples.length * 2, true);
+  writeString(8, 'WAVE');
+  writeString(12, 'fmt ');
+  view.setUint32(16, 16, true); // PCM chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, 16000, true); // sample rate
+  view.setUint32(28, 16000 * 2, true); // byte rate
+  view.setUint16(32, 2, true); // block align
+  view.setUint16(34, 16, true); // bits per sample
+  writeString(36, 'data');
+  view.setUint32(40, samples.length * 2, true);
+
+  let offset = 44;
+  for (let i = 0; i < samples.length; i++, offset += 2) {
+    const clamped = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(offset, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
+  }
+  return buffer;
+}
+
+function computeRms(samples: Float32Array): number {
+  if (samples.length === 0) return 0;
+  let sumSq = 0;
+  for (let i = 0; i < samples.length; i++) {
+    sumSq += samples[i] * samples[i];
+  }
+  return Math.sqrt(sumSq / samples.length);
+}
+
 export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
   target,
+  aiMode = 'local',
+  teleprompterProvider,
   availableNotes = [],
   onSelectNoteForPrompter,
   onExit,
 }) => {
   const { t } = useI18n();
 
+  const webSpeechSupported = useMemo(() => Boolean(getSpeechRecognitionCtor()), []);
+  const preferCloudLive =
+    aiMode === 'cloud' || (aiMode === 'hybrid' && teleprompterProvider === 'gemini');
+
   const [sentences, setSentences] = useState<TeleprompterSentence[]>(() =>
     target ? splitSentencesLocal(target.script) : [],
   );
   const [currentIndex, setCurrentIndex] = useState(0);
   const [nextIndex, setNextIndex] = useState(1);
-  const [engineName, setEngineName] = useState('local_whisper_tiny');
+  const [engineName, setEngineName] = useState(
+    preferCloudLive ? 'gemini_live' : 'local_whisper_tiny',
+  );
+  const [localInputMode, setLocalInputMode] = useState<'speech_api' | 'whisper_pcm'>(() =>
+    webSpeechSupported ? 'speech_api' : 'whisper_pcm',
+  );
+  const [heardText, setHeardText] = useState('');
+  const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
   const [isListening, setIsListening] = useState(false);
   const [showControls, setShowControls] = useState(true);
 
@@ -69,8 +203,17 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
   const [autoScrollWpm, setAutoScrollWpm] = useState(120);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const isListeningRef = useRef(false);
+  const usingSpeechApiRef = useRef(false);
+  const pcmActiveRef = useRef(false);
+  const lastTranscriptSentRef = useRef('');
+  const lastTranscriptTimeRef = useRef(0);
   const mediaStreamRef = useRef<MediaStream | null>(null);
-  const recorderRef = useRef<MediaRecorder | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const sourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const processorNodeRef = useRef<ScriptProcessorNode | null>(null);
+  const gainNodeRef = useRef<GainNode | null>(null);
   const activeLineRef = useRef<HTMLButtonElement | null>(null);
   const autoScrollTimerRef = useRef<number | null>(null);
 
@@ -83,6 +226,8 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
     setSentences(localSplit);
     setCurrentIndex(0);
     setNextIndex(localSplit.length > 1 ? 1 : 0);
+    setHeardText('');
+    setFallbackNotice(null);
 
     let cancelled = false;
     apiClient
@@ -109,28 +254,79 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
     };
   }, [target]);
 
-  const stopVoiceTracking = useCallback(() => {
-    setIsListening(false);
-    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
-      recorderRef.current.stop();
+  const stopSpeechRecognition = useCallback(() => {
+    usingSpeechApiRef.current = false;
+    if (recognitionRef.current) {
+      const rec = recognitionRef.current;
+      recognitionRef.current = null;
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      try {
+        rec.abort();
+      } catch {
+        // ignore
+      }
     }
-    recorderRef.current = null;
+  }, []);
+
+  const stopPcmStreaming = useCallback(() => {
+    pcmActiveRef.current = false;
+    if (processorNodeRef.current) {
+      processorNodeRef.current.onaudioprocess = null;
+      try {
+        processorNodeRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      processorNodeRef.current = null;
+    }
+    if (gainNodeRef.current) {
+      try {
+        gainNodeRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      gainNodeRef.current = null;
+    }
+    if (sourceNodeRef.current) {
+      try {
+        sourceNodeRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      sourceNodeRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      const ctx = audioCtxRef.current;
+      audioCtxRef.current = null;
+      ctx.close().catch(() => {});
+    }
     if (mediaStreamRef.current) {
       mediaStreamRef.current.getTracks().forEach((tr) => tr.stop());
       mediaStreamRef.current = null;
     }
+  }, []);
+
+  const stopVoiceTracking = useCallback(() => {
+    isListeningRef.current = false;
+    setIsListening(false);
+    stopSpeechRecognition();
+    stopPcmStreaming();
     if (wsRef.current) {
+      const ws = wsRef.current;
+      wsRef.current = null;
       try {
-        if (wsRef.current.readyState === WebSocket.OPEN) {
-          wsRef.current.send(JSON.stringify({ type: 'stop' }));
+        ws.onclose = null;
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'stop' }));
         }
-        wsRef.current.close();
+        ws.close();
       } catch {
         // ignore
       }
-      wsRef.current = null;
     }
-  }, []);
+  }, [stopPcmStreaming, stopSpeechRecognition]);
 
   useEffect(() => {
     return () => {
@@ -139,12 +335,174 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
     };
   }, [stopVoiceTracking]);
 
+  const startPcmStreaming = useCallback(
+    async (ws: WebSocket) => {
+      if (pcmActiveRef.current) return;
+      if (!navigator.mediaDevices?.getUserMedia) return;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return;
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+        },
+      });
+      if (wsRef.current !== ws || !isListeningRef.current) {
+        stream.getTracks().forEach((tr) => tr.stop());
+        return;
+      }
+      mediaStreamRef.current = stream;
+
+      const audioCtx = new AudioCtx();
+      audioCtxRef.current = audioCtx;
+      if (audioCtx.state === 'suspended') {
+        await audioCtx.resume();
+      }
+      const source = audioCtx.createMediaStreamSource(stream);
+      sourceNodeRef.current = source;
+
+      const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+      processorNodeRef.current = processor;
+
+      // Route through zero-gain node so audio graph runs without mic echo
+      const silentGain = audioCtx.createGain();
+      silentGain.gain.value = 0;
+      gainNodeRef.current = silentGain;
+
+      const WINDOW_SAMPLES = 32000; // 2.0s rolling window @ 16 kHz
+      const HOP_SAMPLES = 12000; // send every 0.75s @ 16 kHz
+      const SILENCE_RMS = 0.008;
+      let ring = new Float32Array(0);
+      let sinceLastSend = 0;
+
+      processor.onaudioprocess = (ev) => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        const raw = ev.inputBuffer.getChannelData(0);
+        const chunk = downsampleTo16k(raw, audioCtx.sampleRate);
+        const merged = new Float32Array(Math.min(WINDOW_SAMPLES, ring.length + chunk.length));
+        const keepFromRing = Math.max(0, merged.length - chunk.length);
+        if (keepFromRing > 0) {
+          merged.set(ring.subarray(ring.length - keepFromRing), 0);
+        }
+        const copyChunkStart = Math.max(0, chunk.length - merged.length);
+        merged.set(chunk.subarray(copyChunkStart), keepFromRing);
+        ring = merged;
+        sinceLastSend += chunk.length;
+
+        if (sinceLastSend >= HOP_SAMPLES && ring.length >= HOP_SAMPLES) {
+          sinceLastSend = 0;
+          const tail = ring.subarray(Math.max(0, ring.length - HOP_SAMPLES));
+          if (computeRms(tail) >= SILENCE_RMS && ws.bufferedAmount < 256_000) {
+            ws.send(encodeWav16kMono(ring));
+          }
+        }
+      };
+
+      source.connect(processor);
+      processor.connect(silentGain);
+      silentGain.connect(audioCtx.destination);
+      pcmActiveRef.current = true;
+    },
+    [],
+  );
+
+  const startSpeechApi = useCallback(
+    (ws: WebSocket): boolean => {
+      const Ctor = getSpeechRecognitionCtor();
+      if (!Ctor) return false;
+      try {
+        const rec = new Ctor();
+        rec.continuous = true;
+        rec.interimResults = true;
+        rec.lang = toBcp47(language);
+        usingSpeechApiRef.current = true;
+        lastTranscriptSentRef.current = '';
+        lastTranscriptTimeRef.current = 0;
+
+        rec.onresult = (event) => {
+          if (wsRef.current !== ws || ws.readyState !== WebSocket.OPEN) return;
+          const startIdx = Math.max(0, event.resultIndex);
+          const parts: string[] = [];
+          for (let i = startIdx; i < event.results.length; i++) {
+            const alt = event.results[i]?.[0]?.transcript;
+            if (alt) parts.push(alt);
+          }
+          const combined = parts.join(' ').trim();
+          if (!combined) return;
+          setHeardText(combined);
+          setEngineName('web_speech_api');
+
+          const now = Date.now();
+          if (
+            combined !== lastTranscriptSentRef.current &&
+            now - lastTranscriptTimeRef.current >= 140
+          ) {
+            lastTranscriptSentRef.current = combined;
+            lastTranscriptTimeRef.current = now;
+            ws.send(JSON.stringify({ type: 'transcript', text: combined }));
+          }
+        };
+
+        rec.onerror = (event) => {
+          const fatalErrors = new Set([
+            'not-allowed',
+            'service-not-allowed',
+            'network',
+            'audio-capture',
+            'language-not-supported',
+          ]);
+          if (fatalErrors.has(event.error) && usingSpeechApiRef.current) {
+            stopSpeechRecognition();
+            setFallbackNotice(t('teleprompter.webSpeechFallbackNotice'));
+            setLocalInputMode('whisper_pcm');
+            setEngineName('local_whisper_tiny');
+            if (wsRef.current === ws && isListeningRef.current) {
+              startPcmStreaming(ws).catch(() => {});
+            }
+          }
+        };
+
+        rec.onend = () => {
+          // Keep continuous session alive while actively tracking
+          if (
+            usingSpeechApiRef.current &&
+            isListeningRef.current &&
+            wsRef.current === ws &&
+            recognitionRef.current === rec
+          ) {
+            try {
+              rec.start();
+            } catch {
+              // ignore restart race
+            }
+          }
+        };
+
+        recognitionRef.current = rec;
+        rec.start();
+        setEngineName('web_speech_api');
+        return true;
+      } catch {
+        stopSpeechRecognition();
+        return false;
+      }
+    },
+    [language, startPcmStreaming, stopSpeechRecognition, t],
+  );
+
   const startVoiceTracking = async () => {
     if (sentences.length === 0) return;
     stopVoiceTracking();
+    setFallbackNotice(null);
+    setHeardText('');
     try {
       const ws = new WebSocket(apiClient.getTeleprompterWsUrl());
       wsRef.current = ws;
+      isListeningRef.current = true;
 
       ws.onopen = () => {
         ws.send(
@@ -159,10 +517,17 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
 
       ws.onmessage = (event) => {
         try {
-          const msg = JSON.parse(String(event.data)) as TeleprompterCueMessage;
+          const msg = JSON.parse(String(event.data)) as TeleprompterWsMessage;
           if (msg.type === 'cue') {
             setCurrentIndex(msg.current_index);
             setNextIndex(msg.next_index);
+            if (msg.heard_text) setHeardText(msg.heard_text);
+            if (msg.tracker_engine) setEngineName(msg.tracker_engine);
+          } else if (msg.type === 'notice') {
+            setFallbackNotice(msg.message || t('teleprompter.cloudFallbackNotice'));
+            if (msg.code === 'cloud_fallback_local') {
+              setEngineName('local_whisper_tiny');
+            }
           }
         } catch {
           // ignore malformed frames
@@ -173,21 +538,54 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
         // Fall back gracefully to manual/keyboard control without freezing
       };
 
-      if (navigator.mediaDevices?.getUserMedia && typeof MediaRecorder !== 'undefined') {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        mediaStreamRef.current = stream;
-        const recorder = new MediaRecorder(stream);
-        recorderRef.current = recorder;
-        recorder.ondataavailable = (ev) => {
-          if (ev.data.size > 0 && ws.readyState === WebSocket.OPEN) {
-            ws.send(ev.data);
-          }
-        };
-        recorder.start(400);
-      }
+      ws.onclose = () => {
+        if (wsRef.current === ws) {
+          stopVoiceTracking();
+        }
+      };
+
       setIsListening(true);
+
+      const useSpeechApi =
+        !preferCloudLive && webSpeechSupported && localInputMode === 'speech_api';
+
+      if (useSpeechApi) {
+        const started = startSpeechApi(ws);
+        if (!started) {
+          setFallbackNotice(t('teleprompter.webSpeechFallbackNotice'));
+          setLocalInputMode('whisper_pcm');
+          setEngineName('local_whisper_tiny');
+          await startPcmStreaming(ws);
+        }
+      } else {
+        setEngineName(preferCloudLive ? 'gemini_live' : 'local_whisper_tiny');
+        await startPcmStreaming(ws);
+      }
     } catch {
-      setIsListening(false);
+      stopVoiceTracking();
+    }
+  };
+
+  const handleToggleLocalInputMode = (mode: 'speech_api' | 'whisper_pcm') => {
+    if (mode === localInputMode) return;
+    setLocalInputMode(mode);
+    setFallbackNotice(null);
+    const ws = wsRef.current;
+    if (isListeningRef.current && ws && ws.readyState === WebSocket.OPEN) {
+      if (mode === 'speech_api') {
+        stopPcmStreaming();
+        const started = startSpeechApi(ws);
+        if (!started) {
+          setFallbackNotice(t('teleprompter.webSpeechFallbackNotice'));
+          setLocalInputMode('whisper_pcm');
+          setEngineName('local_whisper_tiny');
+          startPcmStreaming(ws).catch(() => {});
+        }
+      } else {
+        stopSpeechRecognition();
+        setEngineName('local_whisper_tiny');
+        startPcmStreaming(ws).catch(() => {});
+      }
     }
   };
 
@@ -337,7 +735,7 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
       <div
         className={`flex flex-wrap items-center justify-between gap-2 border-b border-white/10 ${themeStyles.bar} px-4 py-2.5`}
       >
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           <span className="font-heading text-sm font-semibold text-white">{target.title}</span>
           <span
             className={`inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-1 text-xs font-medium ${
@@ -356,9 +754,45 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
               {isListening ? t('teleprompter.listeningActive') : t('teleprompter.manualMode')}
             </span>
           </span>
-          <span className="hidden text-[11px] text-[#a8dadc]/80 md:inline">
+          <span
+            data-testid="teleprompter-engine-badge"
+            className="hidden rounded-[4px] border border-white/15 bg-[#1a2332]/60 px-2 py-0.5 text-[11px] font-medium text-[#a8dadc] md:inline"
+          >
             {t('teleprompter.trackerBackend')}: {engineName}
           </span>
+          {!preferCloudLive && webSpeechSupported && (
+            <div
+              role="group"
+              aria-label={t('teleprompter.inputModeLabel')}
+              data-testid="teleprompter-input-mode-toggle"
+              className="inline-flex rounded-[4px] border border-white/15 bg-[#1a2332]/80 p-0.5 text-[10px]"
+            >
+              <button
+                type="button"
+                aria-pressed={localInputMode === 'speech_api'}
+                onClick={() => handleToggleLocalInputMode('speech_api')}
+                className={`rounded-[3px] px-2 py-0.5 font-medium transition-colors ${
+                  localInputMode === 'speech_api'
+                    ? 'bg-[#2d8b8b] text-white'
+                    : 'text-[#a8dadc]/80 hover:text-white'
+                }`}
+              >
+                {t('teleprompter.modeSpeechApi')}
+              </button>
+              <button
+                type="button"
+                aria-pressed={localInputMode === 'whisper_pcm'}
+                onClick={() => handleToggleLocalInputMode('whisper_pcm')}
+                className={`rounded-[3px] px-2 py-0.5 font-medium transition-colors ${
+                  localInputMode === 'whisper_pcm'
+                    ? 'bg-[#2d8b8b] text-white'
+                    : 'text-[#a8dadc]/80 hover:text-white'
+                }`}
+              >
+                {t('teleprompter.modeWhisperPcm')}
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -414,6 +848,43 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Live Heard Snippet & Dismissible Fallback Notice Strip */}
+      {(heardText || fallbackNotice) && (
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2 border-b border-white/10 ${themeStyles.bar} px-4 py-1.5 text-xs`}
+        >
+          <div className="min-w-0 flex-1 truncate text-[#a8dadc]">
+            {heardText && (
+              <span data-testid="teleprompter-heard-text">
+                <span className="font-semibold text-white/80">
+                  {t('teleprompter.heardPrefix')}:
+                </span>{' '}
+                <span className="italic text-[#f1faee]/90">{heardText}</span>
+              </span>
+            )}
+          </div>
+          {fallbackNotice && (
+            <div
+              role="status"
+              aria-live="polite"
+              data-testid="teleprompter-notice-pill"
+              className="inline-flex items-center gap-1.5 rounded-[4px] border border-[#b8732a]/50 bg-[#fdf5eb] px-2.5 py-0.5 text-[11px] font-medium text-[#8f5414]"
+            >
+              <AlertTriangle className="h-3 w-3 shrink-0 text-[#b8732a]" aria-hidden="true" />
+              <span>{fallbackNotice}</span>
+              <button
+                type="button"
+                onClick={() => setFallbackNotice(null)}
+                aria-label={t('common.dismiss')}
+                className="inline-flex h-4 w-4 items-center justify-center rounded-[3px] text-[#8f5414] hover:bg-[#b8732a]/15"
+              >
+                <X className="h-3 w-3" aria-hidden="true" />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Collapsible Readability Toolbar */}
       {showControls && (

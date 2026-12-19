@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
 import stat
 import sys
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,6 +21,11 @@ import yaml
 from .. import config
 from ..audio.clips import delete_draft_audio
 from ..models.router import HybridModelRouter
+
+logger = logging.getLogger("voicenotetaker.wiki")
+
+ProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
+NoticeCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
 
 def _load_llmwiki(wiki_root: Path) -> Any:
@@ -93,6 +100,26 @@ class NoteSummary:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _parse_iso_sort_key(date_str: str) -> float:
+    """Parses ISO date/datetime strings into a UTC epoch float for descending sort."""
+    raw = (date_str or "").strip()
+    if not raw:
+        return 0.0
+    normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        dt = datetime.fromisoformat(normalized)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.timestamp()
+    except ValueError:
+        if len(raw) >= 10:
+            try:
+                return datetime.fromisoformat(raw[:10]).replace(tzinfo=UTC).timestamp()
+            except ValueError:
+                return 0.0
+        return 0.0
 
 
 class PersonalWikiService:
@@ -249,25 +276,40 @@ class PersonalWikiService:
         tag: str = "",
         ingestion_status: str = "all",
     ) -> list[dict[str, Any]]:
-        """Lists all saved notes in raw/notes/ with ingestion status badges."""
+        """Lists all saved notes in raw/notes/ with ingestion status badges.
+
+        Isolates YAML/frontmatter parsing errors per file so one corrupt markdown note
+        never fails the entire listing response.
+        """
         self.ensure_initialized()
-        catalog = self._catalog_records_by_path()
+        try:
+            catalog = self._catalog_records_by_path()
+        except Exception as exc:
+            logger.warning("Failed to read wiki source catalog (%s); proceeding without ingestion badges.", exc)
+            catalog = {}
+
         query_lower = q.strip().lower()
         tag_lower = tag.strip().lower()
-        items: list[dict[str, Any]] = []
+        ranked_items: list[tuple[float, str, dict[str, Any]]] = []
 
         for path in sorted(self.raw_notes_dir.glob("*.md"), reverse=True):
             if path.name.lower() == "readme.md":
                 continue
-            raw_text = path.read_text(encoding="utf-8")
-            meta, body = _split_frontmatter(raw_text)
-            note_id = str(meta.get("id") or path.stem)
-            title = str(meta.get("title") or path.stem)
-            date_str = str(meta.get("date") or "")
-            lang = str(meta.get("language") or "en")
-            tpl = str(meta.get("template_used") or "raw_cleaned_draft")
-            tags_list = [str(t) for t in (meta.get("tags") or [])]
-            summary = str(meta.get("summary") or "")
+            try:
+                raw_text = path.read_text(encoding="utf-8")
+                meta, body = _split_frontmatter(raw_text)
+                note_id = str(meta.get("id") or path.stem)
+                title = str(meta.get("title") or path.stem)
+                date_str = str(meta.get("date") or "")
+                lang = str(meta.get("language") or "en")
+                tpl = str(meta.get("template_used") or "raw_cleaned_draft")
+                raw_tags = meta.get("tags") or []
+                tags_list = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else [str(raw_tags)]
+                summary = str(meta.get("summary") or "")
+            except Exception as exc:
+                logger.warning("Skipping corrupt note file %s: %s", path.name, exc)
+                continue
+
             rel = f"raw/notes/{path.name}"
             rec = catalog.get(rel)
             is_ingested = bool(rec and rec.get("current_status") == "ingested")
@@ -288,21 +330,22 @@ class PersonalWikiService:
             word_count = len(transcript.split()) if lang == "en" else len(transcript.replace(" ", ""))
             locked = (path.stat().st_mode & 0o222) == 0
 
-            items.append(
-                NoteSummary(
-                    id=note_id,
-                    title=title,
-                    date=date_str,
-                    language=lang,
-                    template_used=tpl,
-                    tags=tags_list,
-                    summary=summary,
-                    ingestion_status=status_str,
-                    locked=locked,
-                    word_count=word_count,
-                ).to_dict()
-            )
-        return items
+            summary_dict = NoteSummary(
+                id=note_id,
+                title=title,
+                date=date_str,
+                language=lang,
+                template_used=tpl,
+                tags=tags_list,
+                summary=summary,
+                ingestion_status=status_str,
+                locked=locked,
+                word_count=word_count,
+            ).to_dict()
+            ranked_items.append((_parse_iso_sort_key(date_str), path.name, summary_dict))
+
+        ranked_items.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
+        return [entry[2] for entry in ranked_items]
 
     def get_note(self, note_id: str) -> dict[str, Any]:
         self.ensure_initialized()
@@ -340,11 +383,24 @@ class PersonalWikiService:
             "wiki_reference_path": ref_rel if ref_exists else None,
         }
 
-    async def ingest_note(self, note_id: str, router: HybridModelRouter) -> dict[str, Any]:
+    async def ingest_note(
+        self,
+        note_id: str,
+        router: HybridModelRouter,
+        *,
+        progress_cb: ProgressCallback | None = None,
+        notice_cb: NoticeCallback | None = None,
+    ) -> dict[str, Any]:
         """Manually ingests one saved raw/notes/<id>.md into the OKF Personal Notes Wiki."""
+
+        async def _emit(stage: str, pct: int, message: str) -> None:
+            if progress_cb is not None:
+                await progress_cb({"stage": stage, "pct": pct, "message": message})
+
         root = self.ensure_initialized()
         note = self.get_note(note_id)
         if note["ingestion_status"] == "ingested" and note.get("wiki_reference_path"):
+            await _emit("complete", 100, "Already ingested")
             return {
                 "note": note,
                 "source_id": note.get("source_id"),
@@ -356,17 +412,27 @@ class PersonalWikiService:
         lw = _load_llmwiki(root)
         cfg = lw["config"].Config.load(root)
 
+        await _emit("registering", 15, "Registering source in catalog...")
         note_uri = f"urn:voicenotetaker:note:{note['id']}"
         record, _created = lw["sources"].add_source(
             cfg, note_path, title=note["title"], original_uri=note_uri
         )
         source_id = str(record["id"])
+
+        await _emit("normalizing", 30, "Normalizing note text...")
         lw["normalize"].normalize_source(cfg, source_id, ocr="off")
         record = lw["sources"].load_record(cfg, source_id)
         content_hash = str(record["content_hash"])
 
-        synthesized_body = await self._synthesize_wiki_reference(note, source_id, router)
+        await _emit("synthesizing", 45, "Synthesizing wiki reference with AI...")
+        synthesized_body = await self._synthesize_wiki_reference(
+            note,
+            source_id,
+            router,
+            notice_cb=notice_cb,
+        )
 
+        await _emit("applying", 92, "Applying wiki plan & rebuilding indexes...")
         now_utc = datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
         okf_meta = {
             "type": "Reference",
@@ -432,11 +498,75 @@ class PersonalWikiService:
             "already_ingested": False,
         }
 
+    def delete_note(self, note_id: str) -> dict[str, Any]:
+        """Deletes a saved raw note and cleans up any synced wiki reference, derived, and catalog files."""
+        raw_id = (note_id or "").strip()
+        if not raw_id or "/" in raw_id or "\\" in raw_id or ".." in raw_id:
+            raise ValueError(f"Invalid note ID: '{note_id}'")
+        safe_id = Path(raw_id).name
+        if safe_id != raw_id or safe_id in {".", ".."}:
+            raise ValueError(f"Invalid note ID: '{note_id}'")
+
+        root = self.ensure_initialized()
+        raw_rel = f"raw/notes/{safe_id}.md"
+        raw_path = self.raw_notes_dir / f"{safe_id}.md"
+        if not raw_path.is_file():
+            raise FileNotFoundError(f"Note '{note_id}' not found.")
+
+        lw = _load_llmwiki(root)
+        cfg = lw["config"].Config.load(root)
+        matching_records = [
+            rec for rec in lw["sources"].list_records(cfg) if str(rec.get("path") or "") == raw_rel
+        ]
+
+        cleaned: list[str] = []
+
+        # Unlock read-only 0444 note file and remove it
+        try:
+            os.chmod(raw_path, 0o644)
+        except OSError:
+            pass
+        raw_path.unlink()
+        cleaned.append(raw_rel)
+
+        # Remove synced OKF reference page if present
+        ref_rel = f"wiki/references/{safe_id}.md"
+        ref_path = root / ref_rel
+        if ref_path.is_file():
+            ref_path.unlink()
+            cleaned.append(ref_rel)
+
+        # Remove derived directory and catalog record(s)
+        for rec in matching_records:
+            source_id = str(rec.get("id") or "").strip()
+            if not source_id:
+                continue
+            derived_dir = cfg.derived_root / source_id
+            if derived_dir.exists():
+                shutil.rmtree(derived_dir)
+                cleaned.append(f"raw/_derived/{source_id}")
+            catalog_file = cfg.catalog_root / f"{source_id}.yaml"
+            if catalog_file.is_file():
+                catalog_file.unlink()
+                cleaned.append(f"raw/_catalog/{source_id}.yaml")
+
+        # Rebuild catalog index and wiki directory indexes so run_maintenance() stays clean
+        lw["sources"].rebuild_catalog_index(cfg)
+        lw["indexes"].build_indexes(cfg.bundle_root, check=False)
+
+        return {
+            "deleted": True,
+            "note_id": safe_id,
+            "cleaned_wiki_files": cleaned,
+        }
+
     async def _synthesize_wiki_reference(
         self,
         note: dict[str, Any],
         source_id: str,
         router: HybridModelRouter,
+        *,
+        notice_cb: NoticeCallback | None = None,
     ) -> str:
         """Uses active Local or Gemini LLM to synthesize a clean OKF reference page with citations."""
         system_prompt = (
@@ -452,7 +582,13 @@ class PersonalWikiService:
             f"Transcript:\n{note['final_transcript']}"
         )
         try:
-            generated = await router.generate_text("wiki_ingest", system_prompt, user_prompt, temperature=0.2)
+            generated = await router.generate_text(
+                "wiki_ingest",
+                system_prompt,
+                user_prompt,
+                temperature=0.2,
+                notice_cb=notice_cb,
+            )
             if generated:
                 if f"[^{source_id}]" not in generated:
                     generated = f"{generated.rstrip()} [^{source_id}]"

@@ -65,7 +65,27 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
       );
     }
 
+    const llmStatus = health.llm?.status;
+    const whisperStatus = health.whisper?.status;
+    const isLocalLoading = llmStatus === 'loading' || whisperStatus === 'loading';
+
     if (aiMode === 'hybrid') {
+      if (isLocalLoading) {
+        return (
+          <span
+            role="status"
+            data-testid="status-pill-loading"
+            className="inline-flex items-center gap-1.5 rounded-[4px] bg-[#fdf5eb]/15 px-2.5 py-1 text-xs font-medium text-[#f6d3a5]"
+            title={`LLM: ${llmStatus ?? 'unknown'} · Whisper: ${whisperStatus ?? 'unknown'}`}
+          >
+            <span
+              className="h-2 w-2 rounded-full bg-[#f6d3a5] motion-safe:animate-pulse"
+              aria-hidden="true"
+            />
+            <span className="hidden md:inline">{t('status.localLoading')}</span>
+          </span>
+        );
+      }
       return (
         <span className="inline-flex items-center gap-1.5 rounded-[4px] bg-[#a8dadc]/20 px-2.5 py-1 text-xs font-medium text-[#a8dadc]">
           <span className="h-2 w-2 rounded-full bg-[#a8dadc]" aria-hidden="true" />
@@ -74,11 +94,28 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
       );
     }
 
-    const llmOk = health.llm?.status === 'ok' || health.llm?.status === 'ready' || health.llm?.status === 'healthy';
+    if (isLocalLoading) {
+      return (
+        <span
+          role="status"
+          data-testid="status-pill-loading"
+          className="inline-flex items-center gap-1.5 rounded-[4px] bg-[#fdf5eb]/15 px-2.5 py-1 text-xs font-medium text-[#f6d3a5]"
+          title={`LLM: ${llmStatus ?? 'unknown'} · Whisper: ${whisperStatus ?? 'unknown'}`}
+        >
+          <span
+            className="h-2 w-2 rounded-full bg-[#f6d3a5] motion-safe:animate-pulse"
+            aria-hidden="true"
+          />
+          <span className="hidden md:inline">{t('status.localLoading')}</span>
+        </span>
+      );
+    }
+
+    const llmOk = llmStatus === 'ok' || llmStatus === 'ready' || llmStatus === 'healthy';
     const whisperOk =
-      health.whisper?.status === 'ok' ||
-      health.whisper?.status === 'ready' ||
-      health.whisper?.status === 'healthy';
+      whisperStatus === 'ok' ||
+      whisperStatus === 'ready' ||
+      whisperStatus === 'healthy';
     const localReady = Boolean(llmOk && whisperOk);
     return (
       <span

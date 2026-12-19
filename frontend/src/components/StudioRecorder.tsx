@@ -1,27 +1,36 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   CheckCircle2,
   GripVertical,
+  Info,
+  Loader2,
   Mic,
   MonitorPlay,
   Pause,
   Play,
   Save,
+  Settings2,
   Sparkles,
   Square,
   Trash2,
   Upload,
   Wand2,
+  X,
 } from 'lucide-react';
-import { apiClient, formatBytes, formatDuration } from '@/api/client';
+import { apiClient, formatBytes, formatDuration, SseStreamError } from '@/api/client';
+import { TemplateManagerModal } from '@/components/TemplateManagerModal';
 import { useI18n } from '@/i18n';
 import type {
+  AppSettings,
   AudioClipItem,
   DraftState,
   FinalizeDraftResult,
+  ProviderOverride,
   SpeakingLanguage,
+  StudioDraftEdits,
   TeleprompterOpenTarget,
   TemplateDefinition,
   TemplateId,
@@ -29,11 +38,15 @@ import type {
 
 interface StudioRecorderProps {
   draft: DraftState | null;
+  settings: AppSettings | null;
   speakingLanguage: SpeakingLanguage;
+  persistedEdits: StudioDraftEdits | null;
+  onPersistedEditsChange: (edits: StudioDraftEdits | null) => void;
   onSpeakingLanguageChange: (lang: SpeakingLanguage) => void;
   onDraftChange: (draft: DraftState | null) => void;
   onNoteFinalized: (result: FinalizeDraftResult) => void;
   onOpenTeleprompter: (target: TeleprompterOpenTarget) => void;
+  onRefreshSettings?: () => void;
 }
 
 const DEFAULT_TEMPLATES: TemplateDefinition[] = [
@@ -75,17 +88,61 @@ const DEFAULT_TEMPLATES: TemplateDefinition[] = [
   },
 ];
 
+function probeAudioFileDuration(file: File): Promise<number | null> {
+  return new Promise((resolve) => {
+    const objectUrl = URL.createObjectURL(file);
+    const audio = document.createElement('audio');
+    let settled = false;
+    const finish = (val: number | null) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeoutId);
+      audio.onloadedmetadata = null;
+      audio.onerror = null;
+      audio.src = '';
+      URL.revokeObjectURL(objectUrl);
+      resolve(val);
+    };
+    const timeoutId = window.setTimeout(() => finish(null), 3000);
+    audio.preload = 'metadata';
+    audio.onloadedmetadata = () => {
+      const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : null;
+      finish(dur);
+    };
+    audio.onerror = () => finish(null);
+    audio.src = objectUrl;
+  });
+}
+
+function getInitialStage(draft: DraftState | null): 'capture' | 'stage1' | 'stage2' {
+  if (draft?.status === 'awaiting_stage2_review') return 'stage2';
+  if (draft?.status === 'awaiting_stage1_review') return 'stage1';
+  return 'capture';
+}
+
 export const StudioRecorder: React.FC<StudioRecorderProps> = ({
   draft,
+  settings,
   speakingLanguage,
+  persistedEdits,
+  onPersistedEditsChange,
   onSpeakingLanguageChange,
   onDraftChange,
   onNoteFinalized,
   onOpenTeleprompter,
+  onRefreshSettings,
 }) => {
   const { t } = useI18n();
 
+  const matchingPersisted =
+    persistedEdits &&
+    (persistedEdits.draftId === (draft?.draft_id ?? null) ||
+      (persistedEdits.draftId === null && Boolean(draft?.draft_id)))
+      ? persistedEdits
+      : null;
+
   const [templates, setTemplates] = useState<TemplateDefinition[]>(DEFAULT_TEMPLATES);
+  const [templateManagerOpen, setTemplateManagerOpen] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
   const [playingClipId, setPlayingClipId] = useState<string | null>(null);
@@ -97,28 +154,97 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
   const [refineProgressLabel, setRefineProgressLabel] = useState<string | null>(null);
   const [isStructuring, setIsStructuring] = useState(false);
   const [isFinalizing, setIsFinalizing] = useState(false);
+  const [aiProgressPct, setAiProgressPct] = useState(0);
+  const [aiProgressMessage, setAiProgressMessage] = useState<string | null>(null);
+  const [aiProgressDetail, setAiProgressDetail] = useState<string | null>(null);
+  const [aiElapsedSeconds, setAiElapsedSeconds] = useState(0);
+  const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
+  const [autoStopNotice, setAutoStopNotice] = useState<string | null>(null);
+  const [importLimitNotice, setImportLimitNotice] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [liveStatusAnnouncement, setLiveStatusAnnouncement] = useState('');
 
-  const [titleInput, setTitleInput] = useState(draft?.title ?? '');
-  const [tagsInput, setTagsInput] = useState((draft?.tags ?? []).join(', '));
-  const [cleanedDraftText, setCleanedDraftText] = useState(draft?.stage1_cleaned_draft ?? '');
+  const [titleInput, setTitleInput] = useState(
+    matchingPersisted?.titleInput ?? draft?.title ?? '',
+  );
+  const [tagsInput, setTagsInput] = useState(
+    matchingPersisted?.tagsInput ?? (draft?.tags ?? []).join(', '),
+  );
+  const [cleanedDraftText, setCleanedDraftText] = useState(
+    matchingPersisted?.cleanedDraftText ?? draft?.stage1_cleaned_draft ?? '',
+  );
   const [structuredScriptText, setStructuredScriptText] = useState(
-    draft?.stage2_structured_script ?? '',
+    matchingPersisted?.structuredScriptText ?? draft?.stage2_structured_script ?? '',
   );
   const [selectedTemplate, setSelectedTemplate] = useState<TemplateId>(
-    draft?.template_id ?? 'default_hook_middle_end',
+    matchingPersisted?.selectedTemplate ?? draft?.template_id ?? 'default_hook_middle_end',
   );
-  const [customOutline, setCustomOutline] = useState(draft?.custom_outline ?? '');
-  const [activeStage, setActiveStage] = useState<'capture' | 'stage1' | 'stage2'>('capture');
+  const [customOutline, setCustomOutline] = useState(
+    matchingPersisted?.customOutline ?? draft?.custom_outline ?? '',
+  );
+  const [activeStage, setActiveStage] = useState<'capture' | 'stage1' | 'stage2'>(
+    matchingPersisted?.activeStage ?? getInitialStage(draft),
+  );
+  const [stage1ProviderOverride, setStage1ProviderOverride] = useState<'' | ProviderOverride>(
+    matchingPersisted?.stage1ProviderOverride ?? '',
+  );
+  const [stage2ProviderOverride, setStage2ProviderOverride] = useState<'' | ProviderOverride>(
+    matchingPersisted?.stage2ProviderOverride ?? '',
+  );
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
   const recordSecondsRef = useRef(0);
+  const autoStopTriggeredRef = useRef(false);
+  const activeLimitRef = useRef<number | null>(null);
   const audioPlayerRef = useRef<HTMLAudioElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const syncedDraftIdRef = useRef<string | null>(
+    matchingPersisted ? (draft?.draft_id ?? null) : (draft?.draft_id ?? null),
+  );
+  const skipDraftHydrationRef = useRef(Boolean(matchingPersisted));
+
+  // Compute active recording limit respecting inline Stage 1 override + quota auto-calibration
+  const activeRecordingLimitSeconds = useMemo<number | null>(() => {
+    if (stage1ProviderOverride === 'local') return null;
+    if (stage1ProviderOverride === 'gemini') {
+      const effectiveTier =
+        settings?.gemini_quota_profile?.detected_tier === 'free'
+          ? 'free'
+          : (settings?.gemini_plan_tier ?? 'free');
+      if (effectiveTier === 'free') {
+        const tpm = settings?.gemini_quota_profile?.detected_stt_tpm;
+        if (typeof tpm === 'number' && tpm > 0) {
+          return Math.min(300, Math.max(30, Math.floor((tpm * 0.9) / 32)));
+        }
+        return 300;
+      }
+      return null;
+    }
+    if (settings && 'cloud_recording_limit_seconds' in settings) {
+      return settings.cloud_recording_limit_seconds ?? null;
+    }
+    const sttProvider =
+      settings?.ai_mode === 'local'
+        ? 'local'
+        : settings?.ai_mode === 'cloud'
+          ? 'gemini'
+          : settings?.task_routing?.transcription?.provider;
+    if (sttProvider === 'gemini') {
+      const effectiveTier =
+        settings?.gemini_quota_profile?.detected_tier === 'free'
+          ? 'free'
+          : (settings?.gemini_plan_tier ?? 'free');
+      return effectiveTier === 'free' ? 300 : null;
+    }
+    return null;
+  }, [stage1ProviderOverride, settings]);
+
+  useEffect(() => {
+    activeLimitRef.current = activeRecordingLimitSeconds;
+  }, [activeRecordingLimitSeconds]);
 
   useEffect(() => {
     apiClient
@@ -131,22 +257,58 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
       });
   }, []);
 
+  // Only hydrate from backend draft when switching to a different draft ID (never wipe unsaved edits!)
   useEffect(() => {
     if (!draft) return;
+    if (skipDraftHydrationRef.current) {
+      skipDraftHydrationRef.current = false;
+      syncedDraftIdRef.current = draft.draft_id;
+      return;
+    }
+    const prevId = syncedDraftIdRef.current;
+    if (prevId === draft.draft_id) return;
+    // If we just created a draft while already editing in Studio (prevId === null), preserve local edits
+    if (prevId === null && (titleInput || tagsInput || cleanedDraftText || structuredScriptText || customOutline)) {
+      syncedDraftIdRef.current = draft.draft_id;
+      return;
+    }
+    syncedDraftIdRef.current = draft.draft_id;
     setTitleInput(draft.title || '');
     setTagsInput((draft.tags || []).join(', '));
     setCleanedDraftText(draft.stage1_cleaned_draft || '');
     setStructuredScriptText(draft.stage2_structured_script || '');
     setSelectedTemplate(draft.template_id || 'default_hook_middle_end');
     setCustomOutline(draft.custom_outline || '');
-    if (draft.status === 'awaiting_stage2_review') {
-      setActiveStage('stage2');
-    } else if (draft.status === 'awaiting_stage1_review') {
-      setActiveStage('stage1');
-    } else {
-      setActiveStage('capture');
-    }
-  }, [draft?.draft_id, draft?.status]);
+    setActiveStage(getInitialStage(draft));
+  }, [draft, titleInput, tagsInput, cleanedDraftText, structuredScriptText, customOutline]);
+
+  // Continuously persist Studio edits up to App.tsx so Studio -> Settings -> Studio keeps all work
+  useEffect(() => {
+    onPersistedEditsChange({
+      draftId: draft?.draft_id ?? null,
+      titleInput,
+      tagsInput,
+      cleanedDraftText,
+      structuredScriptText,
+      selectedTemplate,
+      customOutline,
+      activeStage,
+      stage1ProviderOverride,
+      stage2ProviderOverride,
+    });
+  }, [
+    draft?.draft_id,
+    titleInput,
+    tagsInput,
+    cleanedDraftText,
+    structuredScriptText,
+    selectedTemplate,
+    customOutline,
+    activeStage,
+    stage1ProviderOverride,
+    stage2ProviderOverride,
+    onPersistedEditsChange,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -169,6 +331,8 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
 
   const handleStartRecording = async () => {
     setErrorMessage(null);
+    setAutoStopNotice(null);
+    autoStopTriggeredRef.current = false;
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
       setErrorMessage(t('studio.micDenied'));
       return;
@@ -229,6 +393,16 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
       timerRef.current = window.setInterval(() => {
         recordSecondsRef.current += 1;
         setRecordSeconds(recordSecondsRef.current);
+        const cap = activeLimitRef.current;
+        if (cap !== null && recordSecondsRef.current >= cap && !autoStopTriggeredRef.current) {
+          autoStopTriggeredRef.current = true;
+          const notice = t('studio.autoStoppedNotice', { limit: formatDuration(cap) });
+          setAutoStopNotice(notice);
+          setLiveStatusAnnouncement(notice);
+          if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+            mediaRecorderRef.current.stop();
+          }
+        }
       }, 1000);
     } catch {
       setErrorMessage(t('studio.micDenied'));
@@ -246,9 +420,28 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
     e.target.value = '';
     if (!file) return;
     setErrorMessage(null);
+    setImportLimitNotice(null);
     try {
+      const detectedDuration = await probeAudioFileDuration(file);
+      if (
+        detectedDuration !== null &&
+        activeRecordingLimitSeconds !== null &&
+        detectedDuration > activeRecordingLimitSeconds
+      ) {
+        setImportLimitNotice(
+          t('studio.importExceedsLimitNotice', {
+            duration: formatDuration(detectedDuration),
+            limit: formatDuration(activeRecordingLimitSeconds),
+          }),
+        );
+      }
       const activeDraft = await ensureDraft();
-      const updated = await apiClient.uploadClip(activeDraft.draft_id, file, file.name);
+      const updated = await apiClient.uploadClip(
+        activeDraft.draft_id,
+        file,
+        file.name,
+        detectedDuration ?? undefined,
+      );
       onDraftChange(updated);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Failed to import audio file');
@@ -326,58 +519,152 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
     }
   };
 
+  const applyStreamProgress = (payload: Record<string, unknown>, fallbackMsg: string) => {
+    const pct = typeof payload.pct === 'number' ? payload.pct : undefined;
+    const elapsed =
+      typeof payload.elapsed_seconds === 'number' ? payload.elapsed_seconds : undefined;
+    const stage = typeof payload.stage === 'string' ? payload.stage : '';
+    if (pct !== undefined) setAiProgressPct(Math.min(100, Math.max(0, pct)));
+    if (elapsed !== undefined) setAiElapsedSeconds(elapsed);
+
+    const detailParts: string[] = [];
+    const chunkIdx =
+      typeof payload.chunk_index === 'number'
+        ? payload.chunk_index
+        : typeof payload.clip_index === 'number'
+          ? payload.clip_index
+          : undefined;
+    const chunkTotal =
+      typeof payload.chunk_total === 'number'
+        ? payload.chunk_total
+        : typeof payload.clip_total === 'number'
+          ? payload.clip_total
+          : undefined;
+    if (chunkIdx !== undefined && chunkTotal !== undefined && chunkTotal > 0) {
+      detailParts.push(t('studio.chunkProgress', { current: chunkIdx, total: chunkTotal }));
+    }
+    const segIdx = typeof payload.segment_index === 'number' ? payload.segment_index : undefined;
+    const segTotal = typeof payload.segment_total === 'number' ? payload.segment_total : undefined;
+    if (segIdx !== undefined && segTotal !== undefined && segTotal > 0) {
+      detailParts.push(t('studio.segmentProgress', { current: segIdx, total: segTotal }));
+    }
+    if (payload.cached === true) {
+      detailParts.push(t('studio.cachedChunkTag'));
+    }
+    setAiProgressDetail(detailParts.length > 0 ? detailParts.join(' · ') : null);
+
+    let msg = typeof payload.message === 'string' ? payload.message : fallbackMsg;
+    if (stage === 'preparing' && !payload.message) msg = t('studio.progressPreparing');
+    else if (stage === 'transcribing' && !payload.message) msg = t('studio.progressTranscribing');
+    else if (stage === 'cleaning' && !payload.message) msg = t('studio.progressCleaning');
+    else if (stage === 'structuring' && !payload.message) msg = t('studio.progressStructuring');
+    setAiProgressMessage(msg);
+    setRefineProgressLabel(msg);
+  };
+
   const handleRefine = async () => {
     if (!draft || draft.clips.length === 0) return;
     setErrorMessage(null);
+    setFallbackNotice(null);
     setIsRefining(true);
+    setAiProgressPct(5);
+    setAiElapsedSeconds(0);
+    setAiProgressDetail(null);
+    setAiProgressMessage(t('studio.progressPreparing'));
     setRefineProgressLabel(t('studio.refiningProgress'));
+    const override = stage1ProviderOverride || undefined;
     let streamedText = '';
+    let receivedStreamEvent = false;
+    let pausedReceived = false;
     try {
-      await apiClient.refineDraftStream(draft.draft_id, speakingLanguage, {
-        onProgress: (payload) => {
-          if (typeof payload.message === 'string') setRefineProgressLabel(payload.message);
+      await apiClient.refineDraftStream(
+        draft.draft_id,
+        speakingLanguage,
+        {
+          onProgress: (payload) => {
+            receivedStreamEvent = true;
+            applyStreamProgress(payload, t('studio.refiningProgress'));
+          },
+          onNotice: (payload) => {
+            const msg = payload.message || t('studio.fallbackNoticeDefault');
+            setFallbackNotice(msg);
+            setLiveStatusAnnouncement(msg);
+            onRefreshSettings?.();
+          },
+          onToken: (tok) => {
+            receivedStreamEvent = true;
+            streamedText += tok;
+            setCleanedDraftText(streamedText);
+          },
+          onPaused: (updatedDraft) => {
+            receivedStreamEvent = true;
+            pausedReceived = true;
+            setAiProgressPct(100);
+            onDraftChange(updatedDraft);
+            setCleanedDraftText(updatedDraft.stage1_cleaned_draft || streamedText);
+            setActiveStage('stage1');
+          },
+          onError: (msg) => {
+            receivedStreamEvent = true;
+            setErrorMessage(msg);
+          },
         },
-        onToken: (tok) => {
-          streamedText += tok;
-          setCleanedDraftText(streamedText);
-        },
-        onPaused: (updatedDraft) => {
-          onDraftChange(updatedDraft);
-          setCleanedDraftText(updatedDraft.stage1_cleaned_draft || streamedText);
+        override,
+      );
+      if (!pausedReceived) {
+        const refreshed = await apiClient.getDraft(draft.draft_id);
+        onDraftChange(refreshed);
+        if (refreshed.stage1_cleaned_draft) {
+          setCleanedDraftText(refreshed.stage1_cleaned_draft);
           setActiveStage('stage1');
-        },
-        onError: (msg) => {
-          setErrorMessage(msg);
-        },
-      });
-      // Ensure latest state is synced even if stream finished without paused event
-      const refreshed = await apiClient.getDraft(draft.draft_id);
-      onDraftChange(refreshed);
-      if (refreshed.stage1_cleaned_draft) {
-        setCleanedDraftText(refreshed.stage1_cleaned_draft);
+        } else if (!streamedText) {
+          setErrorMessage('Refinement finished without generating a draft.');
+        }
       }
-      setActiveStage('stage1');
-    } catch {
-      // Fallback to non-streaming POST /refine
-      try {
-        const updated = await apiClient.refineDraft(draft.draft_id, speakingLanguage);
-        onDraftChange(updated);
-        setCleanedDraftText(updated.stage1_cleaned_draft);
-        setActiveStage('stage1');
-      } catch (err) {
+    } catch (err) {
+      if (err instanceof SseStreamError || receivedStreamEvent) {
         setErrorMessage(err instanceof Error ? err.message : 'Refinement failed');
+      } else {
+        // Transport-level fallback to non-streaming POST /refine
+        try {
+          setAiProgressMessage(t('studio.progressTranscribing'));
+          const updated = await apiClient.refineDraft(draft.draft_id, speakingLanguage, override);
+          onDraftChange(updated);
+          if (updated.stage1_cleaned_draft) {
+            setCleanedDraftText(updated.stage1_cleaned_draft);
+            setActiveStage('stage1');
+          } else {
+            setErrorMessage('Refinement returned an empty draft.');
+          }
+        } catch (fallbackErr) {
+          setErrorMessage(
+            fallbackErr instanceof Error ? fallbackErr.message : 'Refinement failed',
+          );
+        }
       }
     } finally {
       setIsRefining(false);
       setRefineProgressLabel(null);
+      setAiProgressPct(0);
+      setAiProgressMessage(null);
+      setAiProgressDetail(null);
+      setAiElapsedSeconds(0);
     }
   };
 
   const handleStructure = async () => {
     if (!draft || !cleanedDraftText.trim()) return;
     setErrorMessage(null);
+    setFallbackNotice(null);
     setIsStructuring(true);
+    setAiProgressPct(10);
+    setAiElapsedSeconds(0);
+    setAiProgressDetail(null);
+    setAiProgressMessage(t('studio.progressStructuring'));
+    const override = stage2ProviderOverride || undefined;
     let streamed = '';
+    let receivedStreamEvent = false;
+    let pausedReceived = false;
     try {
       await apiClient.structureDraftStream(
         draft.draft_id,
@@ -385,41 +672,78 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
           cleaned_draft: cleanedDraftText,
           template_id: selectedTemplate,
           custom_outline: selectedTemplate === 'custom' ? customOutline : undefined,
+          provider_override: override,
         },
         {
+          onProgress: (payload) => {
+            receivedStreamEvent = true;
+            applyStreamProgress(payload, t('studio.progressStructuring'));
+          },
+          onNotice: (payload) => {
+            const msg = payload.message || t('studio.fallbackNoticeDefault');
+            setFallbackNotice(msg);
+            setLiveStatusAnnouncement(msg);
+            onRefreshSettings?.();
+          },
           onToken: (tok) => {
+            receivedStreamEvent = true;
             streamed += tok;
             setStructuredScriptText(streamed);
           },
           onPaused: (updatedDraft) => {
+            receivedStreamEvent = true;
+            pausedReceived = true;
+            setAiProgressPct(100);
             onDraftChange(updatedDraft);
             setStructuredScriptText(updatedDraft.stage2_structured_script || streamed);
             setActiveStage('stage2');
           },
-          onError: (msg) => setErrorMessage(msg),
+          onError: (msg) => {
+            receivedStreamEvent = true;
+            setErrorMessage(msg);
+          },
         },
       );
-      const refreshed = await apiClient.getDraft(draft.draft_id);
-      onDraftChange(refreshed);
-      if (refreshed.stage2_structured_script) {
-        setStructuredScriptText(refreshed.stage2_structured_script);
+      if (!pausedReceived) {
+        const refreshed = await apiClient.getDraft(draft.draft_id);
+        onDraftChange(refreshed);
+        if (refreshed.stage2_structured_script) {
+          setStructuredScriptText(refreshed.stage2_structured_script);
+          setActiveStage('stage2');
+        } else if (!streamed) {
+          setErrorMessage('Structuring finished without generating a script.');
+        }
       }
-      setActiveStage('stage2');
-    } catch {
-      try {
-        const updated = await apiClient.structureDraft(draft.draft_id, {
-          cleaned_draft: cleanedDraftText,
-          template_id: selectedTemplate,
-          custom_outline: selectedTemplate === 'custom' ? customOutline : undefined,
-        });
-        onDraftChange(updated);
-        setStructuredScriptText(updated.stage2_structured_script);
-        setActiveStage('stage2');
-      } catch (err) {
+    } catch (err) {
+      if (err instanceof SseStreamError || receivedStreamEvent) {
         setErrorMessage(err instanceof Error ? err.message : 'Structuring failed');
+      } else {
+        try {
+          const updated = await apiClient.structureDraft(draft.draft_id, {
+            cleaned_draft: cleanedDraftText,
+            template_id: selectedTemplate,
+            custom_outline: selectedTemplate === 'custom' ? customOutline : undefined,
+            provider_override: override,
+          });
+          onDraftChange(updated);
+          if (updated.stage2_structured_script) {
+            setStructuredScriptText(updated.stage2_structured_script);
+            setActiveStage('stage2');
+          } else {
+            setErrorMessage('Structuring returned an empty script.');
+          }
+        } catch (fallbackErr) {
+          setErrorMessage(
+            fallbackErr instanceof Error ? fallbackErr.message : 'Structuring failed',
+          );
+        }
       }
     } finally {
       setIsStructuring(false);
+      setAiProgressPct(0);
+      setAiProgressMessage(null);
+      setAiProgressDetail(null);
+      setAiElapsedSeconds(0);
     }
   };
 
@@ -428,6 +752,12 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
     if (!content) return;
     setErrorMessage(null);
     setIsFinalizing(true);
+    setAiProgressPct(35);
+    setAiElapsedSeconds(0);
+    setAiProgressMessage(t('studio.progressSaving'));
+    const saveTimer = window.setInterval(() => {
+      setAiProgressPct((prev) => (prev < 88 ? prev + 12 : prev));
+    }, 250);
     try {
       const activeDraft = await ensureDraft();
       const parsedTags = tagsInput
@@ -445,11 +775,16 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
         template_used: useStage2 ? selectedTemplate : 'raw_cleaned_draft',
         tags: parsedTags,
       });
+      setAiProgressPct(100);
       onNoteFinalized(res);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Failed to save note');
     } finally {
+      window.clearInterval(saveTimer);
       setIsFinalizing(false);
+      setAiProgressPct(0);
+      setAiProgressMessage(null);
+      setAiElapsedSeconds(0);
     }
   };
 
@@ -461,8 +796,9 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
     return Math.max(latinWords, cjkChars);
   }, [activeStage, structuredScriptText, cleanedDraftText]);
 
-  const templateDisplayName = (id: TemplateId): string => {
-    switch (id) {
+  const templateDisplayName = (tpl: TemplateDefinition): string => {
+    if (tpl.is_customized) return tpl.name;
+    switch (tpl.id) {
       case 'default_hook_middle_end':
         return t('studio.templateDefault');
       case 'youtube_tutorial':
@@ -475,7 +811,26 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
         return t('studio.templateStorytelling');
       case 'custom':
         return t('studio.templateCustom');
+      default:
+        return tpl.name;
     }
+  };
+
+  const selectedTemplateObj =
+    templates.find((tpl) => tpl.id === selectedTemplate) ?? templates[0];
+
+  const handleTemplatesChanged = (nextTemplates: TemplateDefinition[], suggestedId?: string) => {
+    if (nextTemplates.length === 0) return;
+    setTemplates(nextTemplates);
+    if (suggestedId && nextTemplates.some((tpl) => tpl.id === suggestedId)) {
+      setSelectedTemplate(suggestedId);
+    } else if (!nextTemplates.some((tpl) => tpl.id === selectedTemplate)) {
+      setSelectedTemplate(nextTemplates[0].id);
+    }
+  };
+
+  const handleInsertCustomExample = () => {
+    setCustomOutline(t('studio.customOutlineExample'));
   };
 
   const clips = draft?.clips ?? [];
@@ -533,6 +888,31 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
         </div>
       </section>
 
+      {fallbackNotice && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="studio-fallback-notice"
+          className="flex items-start justify-between gap-2.5 rounded-[8px] border border-[#b8732a]/30 bg-[#fdf5eb] px-4 py-3 text-xs text-[#8f5414]"
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#b8732a]" aria-hidden="true" />
+            <span>
+              <strong className="font-semibold">{t('studio.noticeLabel')}:</strong>{' '}
+              {fallbackNotice}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setFallbackNotice(null)}
+            aria-label={t('common.dismiss')}
+            className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] text-[#8f5414] hover:bg-[#b8732a]/15"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
       {errorMessage && (
         <div
           role="alert"
@@ -542,78 +922,207 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
         </div>
       )}
 
+      {(isRefining || isStructuring || isFinalizing) && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="studio-ai-progress"
+          className="hairline-border rounded-[8px] bg-[#ffffff] p-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="inline-flex flex-wrap items-center gap-2 font-medium text-[#1a2332]">
+              <Loader2 className="h-4 w-4 animate-spin text-[#2d8b8b]" aria-hidden="true" />
+              <span>
+                {aiProgressMessage ??
+                  (isFinalizing
+                    ? t('studio.progressSaving')
+                    : isStructuring
+                      ? t('studio.progressStructuring')
+                      : t('studio.refiningProgress'))}
+              </span>
+              {aiProgressDetail && (
+                <span
+                  data-testid="studio-ai-progress-detail"
+                  className="tabular-nums rounded-[4px] bg-[#a8dadc]/35 px-2 py-0.5 text-[11px] font-medium text-[#1a2332]"
+                >
+                  {aiProgressDetail}
+                </span>
+              )}
+            </span>
+            <span className="tabular-nums font-medium text-[#2d8b8b]">
+              {Math.round(aiProgressPct)}%
+              {aiElapsedSeconds > 0
+                ? ` · ${t('studio.elapsedSeconds', { seconds: aiElapsedSeconds })}`
+                : ''}
+            </span>
+          </div>
+          <progress
+            className="studio-progress mt-2 block h-2.5 w-full"
+            max={100}
+            value={Math.min(100, Math.max(4, aiProgressPct))}
+            aria-label={aiProgressMessage ?? t('studio.aiProcessingTitle')}
+          />
+        </div>
+      )}
+
       {/* Stage 0: Multi-Clip Capture */}
       {activeStage === 'capture' && (
         <section className="space-y-4">
-          <div className="hairline-border flex flex-col items-center justify-between gap-4 rounded-[8px] bg-[#ffffff] p-5 sm:flex-row">
-            <div className="flex items-center gap-4">
-              {!isRecording ? (
-                <button
-                  type="button"
-                  onClick={handleStartRecording}
-                  className="inline-flex items-center gap-2 rounded-[4px] bg-[#2d8b8b] px-5 py-3 text-sm font-medium text-white hover:bg-[#237171]"
-                >
-                  <Mic className="h-4 w-4" aria-hidden="true" />
-                  <span>
-                    {clips.length > 0 ? t('studio.recordAnother') : t('studio.recordBtn')}
-                  </span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={handleStopRecording}
-                  className="inline-flex items-center gap-2 rounded-[4px] bg-[#c93b3b] px-5 py-3 text-sm font-medium text-white hover:bg-[#a92f2f]"
-                >
-                  <Square className="h-4 w-4 fill-current" aria-hidden="true" />
-                  <span>{t('studio.stopBtn')}</span>
-                </button>
-              )}
-
-              {isRecording && (
-                <div className="flex items-center gap-3">
-                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#c93b3b]">
-                    <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-[#c93b3b]" />
-                    <span>{t('studio.recordingLive')}</span>
-                  </span>
-                  <span className="tabular-nums font-heading text-base font-semibold text-[#1a2332]">
-                    {formatDuration(recordSeconds)}
-                  </span>
-                  <div className="flex h-5 items-end gap-0.5" aria-hidden="true">
-                    {[0, 1, 2, 3, 4].map((bar) => (
-                      <span
-                        key={bar}
-                        className="wave-bar w-1 rounded-full bg-[#2d8b8b]"
-                        style={{
-                          height: '100%',
-                          animationDelay: `${bar * 0.14}s`,
-                        }}
-                      />
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <div className="flex items-center gap-2">
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="audio/*,.webm,.wav,.mp3,.m4a"
-                onChange={handleFileUpload}
-                className="hidden"
-              />
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="hairline-border inline-flex items-center gap-1.5 rounded-[4px] bg-[#f1faee] px-3 py-2 text-xs font-medium text-[#1a2332] hover:bg-[#a8dadc]/30"
-              >
-                <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{t('studio.uploadClipBtn')}</span>
-              </button>
-              <span className="hidden text-[11px] text-[#4a5b6c] sm:inline">
-                {t('studio.uploadClipHint')}
+          {!isRecording && activeRecordingLimitSeconds !== null && (
+            <div
+              data-testid="recording-limit-banner"
+              className="flex items-start gap-2.5 rounded-[8px] border border-[#b8732a]/30 bg-[#fdf5eb] px-4 py-3 text-xs text-[#8f5414]"
+            >
+              <Info className="mt-0.5 h-4 w-4 shrink-0 text-[#b8732a]" aria-hidden="true" />
+              <span>
+                {t('studio.freeTierLimitBanner', {
+                  limit: formatDuration(activeRecordingLimitSeconds),
+                })}
               </span>
             </div>
+          )}
+
+          {autoStopNotice && (
+            <div
+              role="status"
+              aria-live="polite"
+              data-testid="recording-autostop-notice"
+              className="flex items-start justify-between gap-2.5 rounded-[8px] border border-[#b8732a]/35 bg-[#fdf5eb] px-4 py-3 text-xs font-medium text-[#8f5414]"
+            >
+              <div className="flex items-start gap-2">
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#b8732a]" aria-hidden="true" />
+                <span>{autoStopNotice}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAutoStopNotice(null)}
+                aria-label={t('common.dismiss')}
+                className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] text-[#8f5414] hover:bg-[#b8732a]/15"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          )}
+
+          {importLimitNotice && (
+            <div
+              role="status"
+              data-testid="import-limit-notice"
+              className="flex items-start justify-between gap-2.5 rounded-[8px] border border-[#2d8b8b]/30 bg-[#a8dadc]/25 px-4 py-2.5 text-xs text-[#1a2332]"
+            >
+              <div className="flex items-start gap-2">
+                <Info className="mt-0.5 h-4 w-4 shrink-0 text-[#2d8b8b]" aria-hidden="true" />
+                <span>{importLimitNotice}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setImportLimitNotice(null)}
+                aria-label={t('common.dismiss')}
+                className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] text-[#1a2332] hover:bg-[#2d8b8b]/15"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          )}
+
+          <div className="hairline-border space-y-3 rounded-[8px] bg-[#ffffff] p-5">
+            <div className="flex flex-col items-center justify-between gap-4 sm:flex-row">
+              <div className="flex flex-wrap items-center gap-4">
+                {!isRecording ? (
+                  <button
+                    type="button"
+                    onClick={handleStartRecording}
+                    className="inline-flex items-center gap-2 rounded-[4px] bg-[#2d8b8b] px-5 py-3 text-sm font-medium text-white hover:bg-[#237171]"
+                  >
+                    <Mic className="h-4 w-4" aria-hidden="true" />
+                    <span>
+                      {clips.length > 0 ? t('studio.recordAnother') : t('studio.recordBtn')}
+                    </span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleStopRecording}
+                    className="inline-flex items-center gap-2 rounded-[4px] bg-[#c93b3b] px-5 py-3 text-sm font-medium text-white hover:bg-[#a92f2f]"
+                  >
+                    <Square className="h-4 w-4 fill-current" aria-hidden="true" />
+                    <span>{t('studio.stopBtn')}</span>
+                  </button>
+                )}
+
+                {isRecording && (
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#c93b3b]">
+                      <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-[#c93b3b]" />
+                      <span>{t('studio.recordingLive')}</span>
+                    </span>
+                    <span
+                      data-testid="recording-countdown"
+                      className={`tabular-nums font-heading text-base font-semibold ${
+                        activeRecordingLimitSeconds !== null &&
+                        activeRecordingLimitSeconds - recordSeconds <= 30
+                          ? 'text-[#8f5414]'
+                          : 'text-[#1a2332]'
+                      }`}
+                    >
+                      {activeRecordingLimitSeconds !== null
+                        ? `${formatDuration(recordSeconds)} / ${formatDuration(activeRecordingLimitSeconds)} · ${t('studio.recordingRemaining', { remaining: formatDuration(Math.max(0, activeRecordingLimitSeconds - recordSeconds)) })}`
+                        : formatDuration(recordSeconds)}
+                    </span>
+                    <div className="flex h-5 items-end gap-0.5" aria-hidden="true">
+                      {[0, 1, 2, 3, 4].map((bar) => (
+                        <span
+                          key={bar}
+                          className="wave-bar w-1 rounded-full bg-[#2d8b8b]"
+                          style={{
+                            height: '100%',
+                            animationDelay: `${bar * 0.14}s`,
+                          }}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="audio/*,.webm,.wav,.mp3,.m4a"
+                  onChange={handleFileUpload}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="hairline-border inline-flex items-center gap-1.5 rounded-[4px] bg-[#f1faee] px-3 py-2 text-xs font-medium text-[#1a2332] hover:bg-[#a8dadc]/30"
+                >
+                  <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{t('studio.uploadClipBtn')}</span>
+                </button>
+                <span className="hidden text-[11px] text-[#4a5b6c] sm:inline">
+                  {t('studio.uploadClipHint')}
+                </span>
+              </div>
+            </div>
+
+            {isRecording && activeRecordingLimitSeconds !== null && (
+              <div className="pt-1">
+                <progress
+                  className="studio-progress block h-2.5 w-full"
+                  max={activeRecordingLimitSeconds}
+                  value={Math.min(recordSeconds, activeRecordingLimitSeconds)}
+                  aria-label={t('studio.recordingLimitProgressLabel')}
+                  style={
+                    {
+                      '--progress-bar-fill':
+                        activeRecordingLimitSeconds - recordSeconds <= 30 ? '#b8732a' : '#2d8b8b',
+                    } as React.CSSProperties
+                  }
+                />
+              </div>
+            )}
           </div>
 
           {/* Clips List */}
@@ -744,7 +1253,29 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
               </ul>
             )}
 
-            <div className="mt-5 flex justify-end border-t border-[#1a2332]/10 pt-4">
+            <div className="mt-5 flex flex-wrap items-center justify-end gap-2.5 border-t border-[#1a2332]/10 pt-4">
+              <div className="flex items-center gap-1.5">
+                <label
+                  htmlFor="stage1-provider-select"
+                  className="text-xs font-medium text-[#4a5b6c]"
+                >
+                  {t('studio.providerOverrideLabel')}:
+                </label>
+                <select
+                  id="stage1-provider-select"
+                  data-testid="stage1-provider-select"
+                  value={stage1ProviderOverride}
+                  onChange={(e) =>
+                    setStage1ProviderOverride(e.target.value as '' | ProviderOverride)
+                  }
+                  disabled={isRefining}
+                  className="hairline-border rounded-[4px] bg-[#f1faee] px-2.5 py-2 text-xs font-medium text-[#1a2332]"
+                >
+                  <option value="">{t('studio.providerDefault')}</option>
+                  <option value="local">{t('studio.providerLocal')}</option>
+                  <option value="gemini">{t('studio.providerGemini')}</option>
+                </select>
+              </div>
               <button
                 type="button"
                 onClick={handleRefine}
@@ -830,12 +1361,23 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
               <div className="hairline-border space-y-3 rounded-[8px] bg-[#f1faee] p-4">
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div>
-                    <label
-                      htmlFor="stage2-template-select"
-                      className="block font-heading text-xs font-medium text-[#1a2332]"
-                    >
-                      {t('studio.templateLabel')}
-                    </label>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label
+                        htmlFor="stage2-template-select"
+                        className="block font-heading text-xs font-medium text-[#1a2332]"
+                      >
+                        {t('studio.templateLabel')}
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setTemplateManagerOpen(true)}
+                        data-testid="manage-templates-btn"
+                        className="hairline-border inline-flex items-center gap-1 rounded-[4px] bg-[#ffffff] px-2 py-0.5 text-[11px] font-medium text-[#237171] hover:bg-[#a8dadc]/25"
+                      >
+                        <Settings2 className="h-3 w-3" aria-hidden="true" />
+                        <span>{t('templateManager.manageBtn')}</span>
+                      </button>
+                    </div>
                     <select
                       id="stage2-template-select"
                       value={selectedTemplate}
@@ -844,27 +1386,46 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
                     >
                       {templates.map((tpl) => (
                         <option key={tpl.id} value={tpl.id}>
-                          {templateDisplayName(tpl.id)}
+                          {templateDisplayName(tpl)}
                         </option>
                       ))}
                     </select>
+                    {selectedTemplateObj && selectedTemplate !== 'custom' && selectedTemplateObj.description && (
+                      <p className="mt-1 text-[11px] text-[#4a5b6c]">
+                        {selectedTemplateObj.description}
+                      </p>
+                    )}
                   </div>
 
                   {selectedTemplate === 'custom' && (
                     <div>
-                      <label
-                        htmlFor="custom-outline-input"
-                        className="block font-heading text-xs font-medium text-[#1a2332]"
-                      >
-                        {t('studio.customOutlineLabel')}
-                      </label>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label
+                          htmlFor="custom-outline-input"
+                          className="block font-heading text-xs font-medium text-[#1a2332]"
+                        >
+                          {t('studio.customOutlineLabel')}
+                        </label>
+                        <button
+                          type="button"
+                          onClick={handleInsertCustomExample}
+                          data-testid="insert-custom-example-btn"
+                          className="hairline-border inline-flex items-center gap-1 rounded-[4px] bg-[#ffffff] px-2 py-0.5 text-[11px] font-medium text-[#237171] hover:bg-[#a8dadc]/25"
+                        >
+                          <Sparkles className="h-3 w-3" aria-hidden="true" />
+                          <span>{t('studio.insertExampleBtn')}</span>
+                        </button>
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-[#4a5b6c]">
+                        {t('studio.customOutlineGuide')}
+                      </p>
                       <textarea
                         id="custom-outline-input"
-                        rows={3}
+                        rows={5}
                         value={customOutline}
                         onChange={(e) => setCustomOutline(e.target.value)}
                         placeholder={t('studio.customOutlinePlaceholder')}
-                        className="hairline-border mt-1 w-full rounded-[4px] bg-[#ffffff] p-2 text-xs text-[#1a2332]"
+                        className="hairline-border mt-1 w-full rounded-[4px] bg-[#ffffff] p-2 font-body text-xs leading-relaxed text-[#1a2332]"
                       />
                     </div>
                   )}
@@ -900,6 +1461,30 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
                       <span>{t('studio.openTeleprompterDraftBtn')}</span>
                     </button>
 
+                    <div className="flex items-center gap-1.5">
+                      <label
+                        htmlFor="stage2-provider-select"
+                        className="visually-hidden"
+                      >
+                        {t('studio.providerOverrideLabel')}
+                      </label>
+                      <select
+                        id="stage2-provider-select"
+                        data-testid="stage2-provider-select"
+                        value={stage2ProviderOverride}
+                        onChange={(e) =>
+                          setStage2ProviderOverride(e.target.value as '' | ProviderOverride)
+                        }
+                        disabled={isStructuring}
+                        aria-label={t('studio.providerOverrideLabel')}
+                        className="hairline-border rounded-[4px] bg-[#ffffff] px-2.5 py-2 text-xs font-medium text-[#1a2332]"
+                      >
+                        <option value="">{t('studio.providerDefault')}</option>
+                        <option value="local">{t('studio.providerLocal')}</option>
+                        <option value="gemini">{t('studio.providerGemini')}</option>
+                      </select>
+                    </div>
+
                     <button
                       type="button"
                       onClick={handleStructure}
@@ -927,7 +1512,9 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
                     {t('studio.stage2Heading')}
                   </h2>
                   <p className="text-xs text-[#4a5b6c]">
-                    {templateDisplayName(selectedTemplate)}
+                    {selectedTemplateObj
+                      ? templateDisplayName(selectedTemplateObj)
+                      : selectedTemplate}
                   </p>
                 </div>
                 <span className="tabular-nums rounded-[4px] bg-[#f1faee] px-2.5 py-1 text-xs font-medium text-[#1a2332] hairline-border">
@@ -947,7 +1534,7 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
               />
 
               <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-[#1a2332]/10 pt-3">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     onClick={() => setActiveStage('stage1')}
@@ -955,6 +1542,20 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
                   >
                     {t('studio.backToStage1')}
                   </button>
+                  <select
+                    data-testid="stage2-provider-select-rerun"
+                    value={stage2ProviderOverride}
+                    onChange={(e) =>
+                      setStage2ProviderOverride(e.target.value as '' | ProviderOverride)
+                    }
+                    disabled={isStructuring}
+                    aria-label={t('studio.providerOverrideLabel')}
+                    className="hairline-border rounded-[4px] bg-[#ffffff] px-2.5 py-2 text-xs font-medium text-[#1a2332]"
+                  >
+                    <option value="">{t('studio.providerDefault')}</option>
+                    <option value="local">{t('studio.providerLocal')}</option>
+                    <option value="gemini">{t('studio.providerGemini')}</option>
+                  </select>
                   <button
                     type="button"
                     onClick={handleStructure}
@@ -999,6 +1600,12 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
           )}
         </section>
       )}
+      <TemplateManagerModal
+        isOpen={templateManagerOpen}
+        templates={templates}
+        onClose={() => setTemplateManagerOpen(false)}
+        onTemplatesChanged={handleTemplatesChanged}
+      />
     </div>
   );
 };

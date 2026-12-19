@@ -1,9 +1,10 @@
-"""Forgiving forward-only fuzzy sentence matcher for EN, JA, zh-Hant, and zh-Hans."""
+"""Forgiving forward-only word-level teleprompter matcher for EN, JA, zh-Hant, and zh-Hans."""
 
 from __future__ import annotations
 
 import re
 import unicodedata
+from collections import deque
 from dataclasses import asdict, dataclass
 from difflib import SequenceMatcher
 from typing import Any
@@ -12,6 +13,10 @@ from ..audio.chinese import normalize_chinese_script
 
 CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\u31f0-\u31ff]")
 LATIN_WORD_RE = re.compile(r"[a-z0-9]+(?:'[a-z0-9]+)?")
+STREAM_TOKEN_RE = re.compile(
+    r"[a-z0-9]+(?:'[a-z0-9]+)?|[\u4e00-\u9fff\u3040-\u30ff\u31f0-\u31ff]"
+)
+_ALNUM_CJK_RE = re.compile(r"[^\w\u4e00-\u9fff\u3040-\u30ff]+")
 
 
 def split_script_sentences(text: str, language: str = "en") -> list[str]:
@@ -49,14 +54,21 @@ def _normalize_for_match(text: str, language: str) -> str:
     return norm.lower().strip()
 
 
+def _extract_stream_tokens(text: str, language: str) -> list[str]:
+    """Extracts ordered Latin word tokens and CJK character tokens."""
+    norm = _normalize_for_match(text, language)
+    if not norm:
+        return []
+    return STREAM_TOKEN_RE.findall(norm)
+
+
 def _extract_tokens(text: str, language: str) -> list[str]:
+    """Extracts Latin words plus CJK unigrams and bigrams for resilient fuzzy scoring."""
     norm = _normalize_for_match(text, language)
     if not norm:
         return []
     tokens: list[str] = []
-    # Collect Latin/numeric words
     tokens.extend(LATIN_WORD_RE.findall(norm))
-    # Collect CJK character unigrams and bigrams for resilient JA/ZH fuzzy matching
     cjk_chars = CJK_CHAR_RE.findall(norm)
     tokens.extend(cjk_chars)
     for i in range(len(cjk_chars) - 1):
@@ -77,7 +89,7 @@ class TeleprompterCue:
 
 
 class ForgivingTeleprompterMatcher:
-    """Forward-only fuzzy matcher that cues the NEXT sentence and ignores improvisation."""
+    """Forward-only word-stream fuzzy matcher that tracks long sentences incrementally."""
 
     def __init__(
         self,
@@ -86,17 +98,45 @@ class ForgivingTeleprompterMatcher:
         language: str = "en",
         current_index: int = 0,
         lookahead_window: int = 3,
+        advance_tail_ratio: float = 0.70,
+        rolling_buffer_size: int = 10,
     ) -> None:
         self.sentences = list(sentences)
         self.language = language
         self.lookahead_window = max(1, lookahead_window)
+        self.advance_tail_ratio = max(0.5, min(0.95, advance_tail_ratio))
         self.current_index = max(0, min(current_index, max(0, len(self.sentences) - 1)))
+
+        # Build flattened word/token stream mapping each token back to its sentence index
+        self._stream_tokens: list[str] = []
+        self._stream_sent_idx: list[int] = []
+        self._sent_ranges: list[tuple[int, int]] = []
+        self._sent_tokens: list[list[str]] = []
+
+        for idx, sentence in enumerate(self.sentences):
+            tokens = _extract_stream_tokens(sentence, self.language)
+            start = len(self._stream_tokens)
+            self._stream_tokens.extend(tokens)
+            self._stream_sent_idx.extend([idx] * len(tokens))
+            end = len(self._stream_tokens)
+            self._sent_ranges.append((start, end))
+            self._sent_tokens.append(tokens)
+
+        self._token_cursor: int = (
+            self._sent_ranges[self.current_index][0] if self._sent_ranges else 0
+        )
+        self._rolling_buffer_size: int = max(4, rolling_buffer_size)
+        self._recent_tokens: deque[str] = deque(maxlen=self._rolling_buffer_size)
 
     @property
     def next_index(self) -> int:
         if not self.sentences:
             return 0
         return min(self.current_index + 1, len(self.sentences) - 1)
+
+    @property
+    def token_cursor(self) -> int:
+        return self._token_cursor
 
     def context_hint(self) -> str:
         """Returns current + upcoming sentences for whisper-tiny --prompt hinting."""
@@ -107,10 +147,13 @@ class ForgivingTeleprompterMatcher:
 
     def jump(self, index: int) -> TeleprompterCue:
         """Manual override (click/arrow keys) allowing jump to any valid sentence."""
+        self._recent_tokens.clear()
         if not self.sentences:
             self.current_index = 0
+            self._token_cursor = 0
             return TeleprompterCue(0, 0, "", 1.0, False)
         self.current_index = max(0, min(index, len(self.sentences) - 1))
+        self._token_cursor = self._sent_ranges[self.current_index][0]
         return TeleprompterCue(
             current_index=self.current_index,
             next_index=self.next_index,
@@ -119,36 +162,149 @@ class ForgivingTeleprompterMatcher:
             off_script=False,
         )
 
-    def _score_alignment(self, spoken: str, candidate: str) -> tuple[float, bool]:
-        spoken_tokens = _extract_tokens(spoken, self.language)
-        cand_tokens = _extract_tokens(candidate, self.language)
-        if not spoken_tokens or not cand_tokens:
-            return 0.0, False
+    def _tokens_match(self, a: str, b: str) -> bool:
+        if a == b:
+            return True
+        if len(a) >= 4 and len(b) >= 4 and abs(len(a) - len(b)) <= 2:
+            return SequenceMatcher(None, a, b).ratio() >= 0.72
+        return False
 
-        spoken_set = set(spoken_tokens)
-        cand_set = set(cand_tokens)
-        overlap = len(spoken_set & cand_set) / float(max(1, min(len(spoken_set), len(cand_set))))
+    def _score_span(self, query_tokens: list[str], span_tokens: list[str]) -> float:
+        if not query_tokens or not span_tokens:
+            return 0.0
 
-        spoken_norm = re.sub(r"[^\w\u4e00-\u9fff\u3040-\u30ff]+", "", _normalize_for_match(spoken, self.language))
-        cand_norm = re.sub(r"[^\w\u4e00-\u9fff\u3040-\u30ff]+", "", _normalize_for_match(candidate, self.language))
-        seq_ratio = SequenceMatcher(None, spoken_norm, cand_norm).ratio() if spoken_norm and cand_norm else 0.0
+        # Exact or per-token fuzzy match (handles STT typos like "exposur" vs "exposure"
+        # without letting unrelated English sentences score high on scattered letters)
+        used_span: set[int] = set()
+        matched_q = 0.0
+        for qt in query_tokens:
+            # Prefer exact match first
+            exact_idx = next(
+                (i for i, st in enumerate(span_tokens) if i not in used_span and st == qt),
+                None,
+            )
+            if exact_idx is not None:
+                used_span.add(exact_idx)
+                matched_q += 1.0
+                continue
+            fuzzy_idx = next(
+                (
+                    i
+                    for i, st in enumerate(span_tokens)
+                    if i not in used_span and self._tokens_match(qt, st)
+                ),
+                None,
+            )
+            if fuzzy_idx is not None:
+                used_span.add(fuzzy_idx)
+                matched_q += 0.85
 
-        # Check if spoken slice matches the tail half of candidate (ready for next-line cue)
-        tail_tokens = set(cand_tokens[len(cand_tokens) // 2 :]) if len(cand_tokens) >= 2 else cand_set
-        tail_hit = bool(spoken_set & tail_tokens) and (
-            len(spoken_set & tail_tokens) / float(max(1, len(tail_tokens))) >= 0.45
-        )
+        token_recall = matched_q / float(len(query_tokens))
+        if token_recall <= 0.0:
+            return 0.0
 
-        score = max(overlap * 0.7 + seq_ratio * 0.3, seq_ratio)
-        return round(min(1.0, score), 3), tail_hit
+        tok_seq_ratio = SequenceMatcher(None, query_tokens, span_tokens).ratio()
+        if self._is_cjk_dominant(query_tokens):
+            q_str = "".join(query_tokens)
+            s_str = "".join(span_tokens)
+            char_ratio = SequenceMatcher(None, q_str, s_str).ratio() if q_str and s_str else 0.0
+            return min(1.0, max(token_recall * 0.6 + tok_seq_ratio * 0.4, char_ratio * 0.92))
+
+        return min(1.0, token_recall * 0.65 + tok_seq_ratio * 0.35)
+
+    def _find_best_span(
+        self,
+        query_tokens: list[str],
+        start_pos: int,
+        end_pos: int,
+    ) -> tuple[float, int, int]:
+        """Finds the best-matching contiguous span inside _stream_tokens[start_pos:end_pos]."""
+        if not query_tokens or start_pos >= end_pos:
+            return 0.0, start_pos, start_pos
+
+        q_len = len(query_tokens)
+        query_set = set(query_tokens)
+        stream = self._stream_tokens
+        max_len = min(end_pos - start_pos, max(q_len + 2, int(q_len * 1.35)))
+        min_len = max(1, min(q_len, end_pos - start_pos))
+
+        # Collect anchor positions: tokens matching query tokens, plus dense fallback if needed
+        anchor_starts: set[int] = set()
+        for pos in range(start_pos, end_pos):
+            tok = stream[pos]
+            if tok in query_set:
+                anchor_starts.add(pos)
+                if pos > start_pos:
+                    anchor_starts.add(pos - 1)
+            elif len(tok) >= 4:
+                # Light typo anchor for longer Latin words
+                for qt in query_set:
+                    if len(qt) >= 4 and qt[0] == tok[0] and abs(len(qt) - len(tok)) <= 2:
+                        anchor_starts.add(pos)
+                        break
+
+        if not anchor_starts:
+            return 0.0, start_pos, start_pos
+
+        best_score = 0.0
+        best_rank = -1.0
+        best_start = start_pos
+        best_end = start_pos
+
+        candidate_lengths = sorted({min_len, q_len, max_len})
+        # Also include intermediate length when query is longer
+        if q_len >= 4:
+            candidate_lengths = sorted({max(2, q_len - 1), q_len, min(max_len, q_len + 1), max_len})
+
+        for s in sorted(anchor_starts):
+            for span_len in candidate_lengths:
+                e = s + span_len
+                if e > end_pos:
+                    continue
+                score = self._score_span(query_tokens, stream[s:e])
+                if score <= 0.0:
+                    continue
+                # Slight proximity preference keeps cursor steady when duplicate phrases appear ahead
+                dist_from_cursor = max(0, s - self._token_cursor)
+                rank = score - min(0.06, dist_from_cursor * 0.0012)
+                if rank > best_rank or (abs(rank - best_rank) < 1e-6 and e > best_end):
+                    best_rank = rank
+                    best_score = score
+                    best_start = s
+                    best_end = e
+
+        return round(best_score, 3), best_start, best_end
+
+    def _trim_span_end(self, query_tokens: list[str], start: int, end: int) -> int:
+        """Trims trailing unmatched tokens from the matched span so cursor stays accurate."""
+        q_set = set(query_tokens)
+        last_matched = end
+        for pos in range(end - 1, start - 1, -1):
+            tok = self._stream_tokens[pos]
+            if tok in q_set:
+                last_matched = pos + 1
+                break
+            if len(tok) >= 4 and any(
+                len(qt) >= 4 and SequenceMatcher(None, qt, tok).ratio() >= 0.72
+                for qt in q_set
+            ):
+                last_matched = pos + 1
+                break
+        return max(start + 1, last_matched)
+
+    def _is_cjk_dominant(self, tokens: list[str]) -> bool:
+        if not tokens:
+            return False
+        cjk_count = sum(1 for tok in tokens if len(tok) == 1 and CJK_CHAR_RE.match(tok))
+        return cjk_count >= len(tokens) * 0.6
 
     def process_transcript(self, spoken_text: str) -> TeleprompterCue:
-        """Processes a spoken chunk forward-only; never jumps backward or errors on tangents."""
-        if not self.sentences:
+        """Processes a spoken chunk forward-only; tracks word-by-word and ignores tangents."""
+        if not self.sentences or not self._stream_tokens:
             return TeleprompterCue(0, 0, "", 0.0, True)
 
-        spoken_tokens = _extract_tokens(spoken_text, self.language)
-        if len(spoken_tokens) < 2:
+        chunk_tokens = _extract_stream_tokens(spoken_text, self.language)
+        if len(chunk_tokens) < 2:
             return TeleprompterCue(
                 current_index=self.current_index,
                 next_index=self.next_index,
@@ -157,21 +313,36 @@ class ForgivingTeleprompterMatcher:
                 off_script=True,
             )
 
-        best_idx: int | None = None
-        best_score = 0.0
-        best_tail = False
+        max_sent_idx = min(len(self.sentences) - 1, self.current_index + self.lookahead_window)
+        search_end = self._sent_ranges[max_sent_idx][1]
+        # Start search at the current token cursor (never backward past current_index start)
+        sent_start = self._sent_ranges[self.current_index][0]
+        # Allow a tiny 2-token overlap window when current sentence was just cued early
+        search_start = max(0, min(self._token_cursor, sent_start) if self._token_cursor < sent_start else self._token_cursor)
 
-        max_idx = min(len(self.sentences), self.current_index + self.lookahead_window + 1)
-        for idx in range(self.current_index, max_idx):
-            score, tail_hit = self._score_alignment(spoken_text, self.sentences[idx])
-            if score > best_score:
-                best_score = score
-                best_idx = idx
-                best_tail = tail_hit
+        # If cursor is right at or after the tail of the current sentence (after early cueing),
+        # keep looking forward across the rest of the current stream + lookahead.
+        best_score, m_start, m_end = self._find_best_span(chunk_tokens, search_start, search_end)
 
-        threshold = 0.36
-        if best_idx is None or best_score < threshold:
-            # Off-script improvisation or tangent: stay calm on current cue
+        # Also check rolling buffer continuation to catch phrases split across 2s audio chunks,
+        # requiring that the *new* chunk itself contributes a real match past the current cursor.
+        if self._recent_tokens and best_score >= 0.25:
+            combined = (list(self._recent_tokens) + chunk_tokens)[-self._rolling_buffer_size :]
+            buf_start = max(0, self._token_cursor - len(self._recent_tokens))
+            buf_score, b_start, b_end = self._find_best_span(combined, buf_start, search_end)
+            if b_end > self._token_cursor and buf_score > best_score + 0.03:
+                best_score, m_start, m_end = buf_score, b_start, b_end
+                m_end = self._trim_span_end(chunk_tokens, b_start, b_end)
+
+        # Slightly stricter threshold for very short 2-token Latin chunks to avoid common-word tangents
+        if self._is_cjk_dominant(chunk_tokens):
+            threshold = 0.45
+        elif len(chunk_tokens) <= 2:
+            threshold = 0.62
+        else:
+            threshold = 0.46
+
+        if best_score < threshold or m_end <= m_start:
             return TeleprompterCue(
                 current_index=self.current_index,
                 next_index=self.next_index,
@@ -180,10 +351,23 @@ class ForgivingTeleprompterMatcher:
                 off_script=True,
             )
 
-        if best_idx > self.current_index:
-            self.current_index = best_idx
-        elif best_idx == self.current_index and best_tail and self.current_index + 1 < len(self.sentences):
-            self.current_index = self.current_index + 1
+        trimmed_end = self._trim_span_end(chunk_tokens, m_start, m_end)
+        # Enforce strict forward-only token cursor
+        self._token_cursor = max(self._token_cursor, trimmed_end)
+        self._recent_tokens.extend(chunk_tokens)
+
+        hit_sent = self._stream_sent_idx[max(0, trimmed_end - 1)]
+
+        if hit_sent > self.current_index:
+            # Landed inside lookahead sentence (+1..+3): advance directly to it
+            self.current_index = min(hit_sent, len(self.sentences) - 1)
+        elif hit_sent == self.current_index:
+            # Advance smoothly once matched word cursor reaches the last ~25-30% of current sentence
+            s_start, s_end = self._sent_ranges[self.current_index]
+            sent_len = max(1, s_end - s_start)
+            progress = (self._token_cursor - s_start) / float(sent_len)
+            if progress >= self.advance_tail_ratio and self.current_index + 1 < len(self.sentences):
+                self.current_index = self.current_index + 1
 
         return TeleprompterCue(
             current_index=self.current_index,

@@ -1,17 +1,21 @@
 import React, { useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   BookOpenCheck,
   Check,
   CheckCircle2,
   Clock3,
   Copy,
+  Loader2,
   Lock,
   MonitorPlay,
+  X,
 } from 'lucide-react';
-import { apiClient } from '@/api/client';
+import { apiClient, SseStreamError } from '@/api/client';
+import { MarkdownReader } from '@/components/MarkdownReader';
 import { useI18n } from '@/i18n';
-import type { SavedNoteDetail, TeleprompterOpenTarget } from '@/types/api';
+import type { IngestNoteResult, SavedNoteDetail, TeleprompterOpenTarget } from '@/types/api';
 
 interface NoteDetailViewProps {
   note: SavedNoteDetail | null;
@@ -28,7 +32,12 @@ export const NoteDetailView: React.FC<NoteDetailViewProps> = ({
 }) => {
   const { t } = useI18n();
   const [isIngesting, setIsIngesting] = useState(false);
+  const [ingestProgressPct, setIngestProgressPct] = useState(0);
+  const [ingestProgressMsg, setIngestProgressMsg] = useState<string | null>(null);
+  const [ingestElapsedSeconds, setIngestElapsedSeconds] = useState(0);
+  const [ingestNotice, setIngestNotice] = useState<string | null>(null);
   const [ingestError, setIngestError] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<'formatted' | 'raw'>('formatted');
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const [linkedPages, setLinkedPages] = useState<string[]>([]);
   const copyTimerRef = useRef<number | null>(null);
@@ -49,14 +58,73 @@ export const NoteDetailView: React.FC<NoteDetailViewProps> = ({
   const handleIngest = async () => {
     setIsIngesting(true);
     setIngestError(null);
+    setIngestNotice(null);
+    setIngestProgressPct(8);
+    setIngestElapsedSeconds(0);
+    setIngestProgressMsg(t('noteDetail.ingestingBtn'));
+
+    let receivedStreamEvent = false;
+    let receivedDone = false;
+
     try {
-      const res = await apiClient.ingestNote(note.id);
-      onNoteUpdated(res.note);
-      setLinkedPages(res.wiki_pages_updated || []);
+      await apiClient.ingestNoteStream(note.id, {
+        onProgress: (payload) => {
+          receivedStreamEvent = true;
+          if (typeof payload.pct === 'number') {
+            setIngestProgressPct(Math.min(100, Math.max(0, payload.pct)));
+          }
+          if (typeof payload.elapsed_seconds === 'number') {
+            setIngestElapsedSeconds(payload.elapsed_seconds);
+          }
+          if (typeof payload.message === 'string' && payload.message.trim()) {
+            setIngestProgressMsg(payload.message);
+          }
+        },
+        onNotice: (payload) => {
+          receivedStreamEvent = true;
+          setIngestNotice(payload.message || t('studio.fallbackNoticeDefault'));
+        },
+        onDone: (payload) => {
+          receivedStreamEvent = true;
+          const res = payload as unknown as IngestNoteResult;
+          if (res && res.note) {
+            receivedDone = true;
+            setIngestProgressPct(100);
+            onNoteUpdated(res.note);
+            setLinkedPages(res.wiki_pages_updated || []);
+          }
+        },
+        onError: (msg) => {
+          receivedStreamEvent = true;
+          setIngestError(msg);
+        },
+      });
+
+      if (!receivedDone) {
+        const refreshed = await apiClient.getNote(note.id);
+        onNoteUpdated(refreshed);
+      }
     } catch (err) {
-      setIngestError(err instanceof Error ? err.message : 'Wiki ingestion failed');
+      if (err instanceof SseStreamError || receivedStreamEvent) {
+        setIngestError(err instanceof Error ? err.message : 'Wiki ingestion failed');
+      } else {
+        // Transport-level fallback to non-streaming POST /ingest
+        try {
+          const res = await apiClient.ingestNote(note.id);
+          setIngestProgressPct(100);
+          onNoteUpdated(res.note);
+          setLinkedPages(res.wiki_pages_updated || []);
+        } catch (fallbackErr) {
+          setIngestError(
+            fallbackErr instanceof Error ? fallbackErr.message : 'Wiki ingestion failed',
+          );
+        }
+      }
     } finally {
       setIsIngesting(false);
+      setIngestProgressPct(0);
+      setIngestProgressMsg(null);
+      setIngestElapsedSeconds(0);
     }
   };
 
@@ -148,6 +216,60 @@ export const NoteDetailView: React.FC<NoteDetailViewProps> = ({
           </div>
         </div>
 
+        {isIngesting && (
+          <div
+            role="status"
+            aria-live="polite"
+            data-testid="ingest-progress-panel"
+            className="hairline-border mt-4 rounded-[8px] bg-[#f1faee] p-3.5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="inline-flex items-center gap-2 font-medium text-[#1a2332]">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#2d8b8b]" aria-hidden="true" />
+                <span>{ingestProgressMsg ?? t('noteDetail.ingestingBtn')}</span>
+              </span>
+              <span className="tabular-nums font-medium text-[#2d8b8b]">
+                {Math.round(ingestProgressPct)}%
+                {ingestElapsedSeconds > 0
+                  ? ` · ${t('studio.elapsedSeconds', { seconds: ingestElapsedSeconds })}`
+                  : ''}
+              </span>
+            </div>
+            <progress
+              data-testid="ingest-progress-bar"
+              className="studio-progress mt-2 block h-2.5 w-full"
+              max={100}
+              value={Math.min(100, Math.max(4, ingestProgressPct))}
+              aria-label={ingestProgressMsg ?? t('noteDetail.ingestingBtn')}
+            />
+          </div>
+        )}
+
+        {ingestNotice && (
+          <div
+            role="status"
+            aria-live="polite"
+            data-testid="ingest-fallback-notice"
+            className="mt-3 flex items-start justify-between gap-2.5 rounded-[8px] border border-[#b8732a]/30 bg-[#fdf5eb] px-4 py-2.5 text-xs text-[#8f5414]"
+          >
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#b8732a]" aria-hidden="true" />
+              <span>
+                <strong className="font-semibold">{t('studio.noticeLabel')}:</strong>{' '}
+                {ingestNotice}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setIngestNotice(null)}
+              aria-label={t('common.dismiss')}
+              className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] text-[#8f5414] hover:bg-[#b8732a]/15"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
         {ingestError && (
           <p role="alert" className="mt-3 text-xs font-medium text-[#c93b3b]">
             {t('common.errorPrefix')}: {ingestError}
@@ -200,11 +322,43 @@ export const NoteDetailView: React.FC<NoteDetailViewProps> = ({
 
       {/* Read-Only Locked Transcript Viewer */}
       <section className="hairline-border rounded-[8px] bg-[#ffffff] p-5 sm:p-6">
-        <div className="flex items-center justify-between gap-2 border-b border-[#1a2332]/10 pb-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1a2332]/10 pb-3">
           <h2 className="font-heading text-base font-semibold text-[#1a2332]">
             {t('noteDetail.scriptHeading')}
           </h2>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <div
+              role="group"
+              aria-label={t('noteDetail.viewModeLabel')}
+              data-testid="note-view-mode-toggle"
+              className="hairline-border inline-flex rounded-[4px] bg-[#f1faee] p-0.5"
+            >
+              <button
+                type="button"
+                aria-pressed={viewMode === 'formatted'}
+                onClick={() => setViewMode('formatted')}
+                className={`rounded-[3px] px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                  viewMode === 'formatted'
+                    ? 'bg-[#2d8b8b] text-white'
+                    : 'text-[#4a5b6c] hover:text-[#1a2332]'
+                }`}
+              >
+                {t('noteDetail.viewFormatted')}
+              </button>
+              <button
+                type="button"
+                aria-pressed={viewMode === 'raw'}
+                onClick={() => setViewMode('raw')}
+                className={`rounded-[3px] px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                  viewMode === 'raw'
+                    ? 'bg-[#2d8b8b] text-white'
+                    : 'text-[#4a5b6c] hover:text-[#1a2332]'
+                }`}
+              >
+                {t('noteDetail.viewRaw')}
+              </button>
+            </div>
+
             <button
               type="button"
               onClick={handleCopy}
@@ -234,12 +388,18 @@ export const NoteDetailView: React.FC<NoteDetailViewProps> = ({
           </div>
         </div>
 
-        <pre
-          ref={scriptRef}
-          className="mt-4 max-w-[72ch] whitespace-pre-wrap font-body text-[15px] leading-[1.7] text-[#1a2332]"
-        >
-          {note.final_transcript || note.raw_markdown}
-        </pre>
+        {viewMode === 'formatted' ? (
+          <div className="mt-4">
+            <MarkdownReader content={note.final_transcript || note.raw_markdown} />
+          </div>
+        ) : (
+          <pre
+            ref={scriptRef}
+            className="mt-4 max-w-[72ch] whitespace-pre-wrap font-mono text-[13px] leading-[1.7] text-[#1a2332]"
+          >
+            {note.final_transcript || note.raw_markdown}
+          </pre>
+        )}
 
         {(note.wiki_reference_path || linkedPages.length > 0) && (
           <div className="mt-6 border-t border-[#1a2332]/10 pt-4">

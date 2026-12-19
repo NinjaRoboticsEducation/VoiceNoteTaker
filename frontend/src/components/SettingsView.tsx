@@ -15,6 +15,7 @@ import { SUPPORTED_LOCALES, UILocale, useI18n } from '@/i18n';
 import type {
   AIMode,
   AppSettings,
+  GeminiPlanTier,
   HealthStatus,
   TaskRouteKey,
   WikiMaintenanceReport,
@@ -53,6 +54,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [lowMemorySaver, setLowMemorySaver] = useState<boolean>(
     settings?.low_memory_saver ?? true,
   );
+  const [autoFallbackToLocal, setAutoFallbackToLocal] = useState<boolean>(
+    settings?.auto_fallback_to_local ?? true,
+  );
+  const [geminiPlanTier, setGeminiPlanTier] = useState<GeminiPlanTier>(
+    settings?.gemini_plan_tier ?? 'free',
+  );
   const [taskRouting, setTaskRouting] = useState(settings?.task_routing);
 
   const [geminiInput, setGeminiInput] = useState('');
@@ -74,6 +81,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setAiMode(settings.ai_mode);
       setLocalTier(settings.local_llm_tier || 'qwen3.5-9b-q6_k');
       setLowMemorySaver(settings.low_memory_saver);
+      setAutoFallbackToLocal(settings.auto_fallback_to_local ?? true);
+      setGeminiPlanTier(settings.gemini_plan_tier ?? 'free');
       setTaskRouting(settings.task_routing);
     }
   }, [settings]);
@@ -95,6 +104,47 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const handleModeSwitch = (mode: AIMode) => {
+    setAiMode(mode);
+    if (mode === 'local') {
+      setTaskRouting({
+        transcription: { provider: 'local', model: 'whisper-large-v3-turbo' },
+        cleanup: { provider: 'local', model: localTier },
+        structuring: { provider: 'local', model: localTier },
+        wiki_ingest: { provider: 'local', model: localTier },
+        ask_wiki: { provider: 'local', model: localTier },
+        teleprompter: { provider: 'local', model: 'whisper-tiny' },
+      });
+    } else if (mode === 'cloud') {
+      setTaskRouting({
+        transcription: {
+          provider: 'gemini',
+          model: settings?.available_gemini_models?.transcription?.[0] ?? 'gemini-3.5-transcribe',
+        },
+        cleanup: {
+          provider: 'gemini',
+          model: settings?.available_gemini_models?.cleanup?.[0] ?? 'gemini-4-hydrogen',
+        },
+        structuring: {
+          provider: 'gemini',
+          model: settings?.available_gemini_models?.structuring?.[0] ?? 'gemini-4-hydrogen',
+        },
+        wiki_ingest: {
+          provider: 'gemini',
+          model: settings?.available_gemini_models?.wiki_ingest?.[0] ?? 'gemini-4-hydrogen',
+        },
+        ask_wiki: {
+          provider: 'gemini',
+          model: settings?.available_gemini_models?.ask_wiki?.[0] ?? 'gemini-4-hydrogen',
+        },
+        teleprompter: {
+          provider: 'gemini',
+          model: settings?.available_gemini_models?.teleprompter?.[0] ?? 'gemini-3.5-transcribe-live',
+        },
+      });
+    }
+  };
+
   const handleSaveSettings = async () => {
     setIsSavingSettings(true);
     setSaveToast(null);
@@ -104,8 +154,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         ai_mode: aiMode,
         local_llm_tier: localTier,
         low_memory_saver: lowMemorySaver,
+        auto_fallback_to_local: autoFallbackToLocal,
+        gemini_plan_tier: geminiPlanTier,
         task_routing: taskRouting,
       });
+      if (aiMode === 'local' && health?.llm?.status !== 'ready') {
+        await apiClient.startLocalServers({ model_id: localTier }).catch(() => {});
+      }
       onSettingsUpdated(updated);
       setSaveToast(t('settings.settingsSavedToast'));
     } catch (err) {
@@ -169,16 +224,36 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const handleGeminiTierChange = async (nextTier: GeminiPlanTier) => {
+    setGeminiPlanTier(nextTier);
+    try {
+      const updated = await apiClient.patchSettings({ gemini_plan_tier: nextTier });
+      onSettingsUpdated(updated);
+    } catch {
+      // will still persist when Save Settings is clicked
+    }
+  };
+
   const updateRouteProvider = (task: TaskRouteKey, provider: 'local' | 'gemini') => {
     if (!taskRouting) return;
+    const defaultLocalModel =
+      task === 'transcription'
+        ? 'whisper-large-v3-turbo'
+        : task === 'teleprompter'
+          ? 'whisper-tiny'
+          : localTier;
     const defaultModel =
       provider === 'local'
-        ? localTier
+        ? defaultLocalModel
         : settings?.available_gemini_models?.[task]?.[0] ?? 'gemini-4-hydrogen';
     setTaskRouting({
       ...taskRouting,
       [task]: { provider, model: defaultModel },
     });
+    if (aiMode !== 'hybrid') {
+      setAiMode('hybrid');
+      setSaveToast(t('settings.hybridAutoSwitchedToast'));
+    }
   };
 
   const updateRouteModel = (task: TaskRouteKey, model: string) => {
@@ -241,7 +316,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <button
               key={mode.id}
               type="button"
-              onClick={() => setAiMode(mode.id)}
+              onClick={() => handleModeSwitch(mode.id)}
               className={`rounded-[4px] px-3 py-2.5 text-xs font-medium transition-colors ${
                 aiMode === mode.id
                   ? 'bg-[#2d8b8b] text-white'
@@ -310,6 +385,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               />
               <span>{t('settings.lowMemorySaver')}</span>
             </label>
+
+            <label className="flex items-start gap-2 text-xs text-[#1a2332]">
+              <input
+                type="checkbox"
+                data-testid="settings-auto-fallback-checkbox"
+                checked={autoFallbackToLocal}
+                onChange={(e) => setAutoFallbackToLocal(e.target.checked)}
+                className="mt-0.5 accent-[#2d8b8b]"
+              />
+              <span>{t('settings.autoFallbackLabel')}</span>
+            </label>
           </div>
 
           {/* Gemini BYOK Key Vault (NO OpenAI) */}
@@ -340,6 +426,42 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   ? settings.gemini_key.mask
                   : t('settings.noKeyStored')}
               </span>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label
+                  htmlFor="settings-gemini-tier"
+                  className="text-xs font-medium text-[#1a2332]"
+                >
+                  {t('settings.geminiTierLabel')}
+                </label>
+                {settings?.gemini_quota_profile && (
+                  <span
+                    data-testid="settings-quota-profile-badge"
+                    className="inline-flex items-center rounded-[4px] border border-[#b8732a]/30 bg-[#fdf5eb] px-2 py-0.5 text-[11px] font-medium text-[#8f5414]"
+                  >
+                    {settings.gemini_quota_profile.detected_stt_tpm
+                      ? t('settings.geminiDetectedBadge', {
+                          tier: settings.gemini_quota_profile.detected_tier,
+                          tpm: settings.gemini_quota_profile.detected_stt_tpm.toLocaleString(),
+                        })
+                      : t('settings.geminiDetectedBadgeNoTpm', {
+                          tier: settings.gemini_quota_profile.detected_tier,
+                        })}
+                  </span>
+                )}
+              </div>
+              <select
+                id="settings-gemini-tier"
+                data-testid="settings-gemini-tier-select"
+                value={geminiPlanTier}
+                onChange={(e) => handleGeminiTierChange(e.target.value as GeminiPlanTier)}
+                className="hairline-border w-full rounded-[4px] bg-[#ffffff] px-2.5 py-1.5 text-xs text-[#1a2332]"
+              >
+                <option value="free">{t('settings.geminiTierFree')}</option>
+                <option value="paid">{t('settings.geminiTierPaid')}</option>
+              </select>
             </div>
 
             <form onSubmit={handleSaveAndTestGemini} className="flex gap-2">

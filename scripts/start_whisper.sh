@@ -3,14 +3,56 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-MODELS_DIR="${VOICENOTE_MODELS_DIR:-${SHARED_MODELS_DIR:-$PROJECT_ROOT/models}}"
+CALLER_MODELS_DIR="${VOICENOTE_MODELS_DIR:-}"
+CALLER_SHARED_MODELS_DIR="${SHARED_MODELS_DIR:-}"
+CALLER_WHISPER_MODEL_PATH="${WHISPER_MODEL_PATH:-}"
 
 if [[ -f "$PROJECT_ROOT/.env" ]]; then
   set -a
   # shellcheck disable=SC1091
   source "$PROJECT_ROOT/.env"
   set +a
-  MODELS_DIR="${VOICENOTE_MODELS_DIR:-${SHARED_MODELS_DIR:-$MODELS_DIR}}"
+fi
+
+# Respect caller-exported overrides ahead of .env
+[[ -n "$CALLER_MODELS_DIR" ]] && export VOICENOTE_MODELS_DIR="$CALLER_MODELS_DIR"
+[[ -n "$CALLER_SHARED_MODELS_DIR" ]] && export SHARED_MODELS_DIR="$CALLER_SHARED_MODELS_DIR"
+[[ -n "$CALLER_WHISPER_MODEL_PATH" ]] && export WHISPER_MODEL_PATH="$CALLER_WHISPER_MODEL_PATH"
+
+MODELS_DIR="${VOICENOTE_MODELS_DIR:-${SHARED_MODELS_DIR:-$PROJECT_ROOT/models}}"
+
+# Single source of truth: honor data/settings.json use_shared_echolearning_models ahead of .env
+PYTHON_BIN="$PROJECT_ROOT/.venv/bin/python"
+[[ ! -x "$PYTHON_BIN" ]] && PYTHON_BIN="$(command -v python3 || true)"
+if [[ -n "$PYTHON_BIN" && -f "$PROJECT_ROOT/data/settings.json" ]]; then
+  RESOLVED_MODELS_DIR="$("$PYTHON_BIN" - "$PROJECT_ROOT/data/settings.json" "$PROJECT_ROOT" "$MODELS_DIR" <<'PY' 2>/dev/null || true
+import json, os, sys
+from pathlib import Path
+
+settings_path = Path(sys.argv[1])
+project_root = Path(sys.argv[2]).resolve()
+models_raw = sys.argv[3]
+models_env = Path(os.path.expandvars(os.path.expanduser(models_raw))).resolve()
+echo_models = (project_root.parent / "EchoLearning" / "models").resolve()
+local_models = (project_root / "models").resolve()
+try:
+    data = json.loads(settings_path.read_text(encoding="utf-8"))
+except Exception:
+    print(str(models_env))
+    sys.exit(0)
+use_shared = data.get("use_shared_echolearning_models")
+if use_shared is False and models_env == echo_models:
+    print(str(local_models))
+elif use_shared is True and echo_models.is_dir():
+    print(str(echo_models))
+else:
+    print(str(models_env))
+PY
+)"
+  if [[ -n "$RESOLVED_MODELS_DIR" ]]; then
+    MODELS_DIR="$RESOLVED_MODELS_DIR"
+    export VOICENOTE_MODELS_DIR="$MODELS_DIR"
+  fi
 fi
 
 WHISPER_PORT="${VOICENOTE_WHISPER_PORT:-18081}"
@@ -46,7 +88,7 @@ else
   THREADS="$(nproc 2>/dev/null || echo 6)"
 fi
 
-echo "Starting VoiceNoteTaker whisper-server on http://127.0.0.1:${WHISPER_PORT} ($MODEL_NAME)..."
+echo "Starting VoiceNoteTaker whisper-server on http://127.0.0.1:${WHISPER_PORT} ($MODEL_NAME from $MODELS_DIR)..."
 exec "$WHISPER_BIN" \
   --model "$MODEL_PATH" \
   --host 127.0.0.1 \

@@ -59,16 +59,20 @@ DEFAULT_LOCAL_LLM_ID = "qwen3.5-9b-q6_k"
 GEMINI_HYDROGEN_MODEL = "gemini-4-hydrogen"
 GEMINI_FLASH_LITE_MODEL = "gemini-3.1-flash-lite"
 GEMINI_TRANSCRIBE_MODEL = "gemini-3.5-transcribe"
-GEMINI_LIVE_MODEL = "gemini-3.5-transcribe-live"
+GEMINI_LIVE_MODEL = "gemini-transcribe-live-1"
 
 AVAILABLE_GEMINI_MODELS: dict[str, list[str]] = {
-    "transcription": ["gemini-3.5-transcribe", "gemini-2.5-flash"],
-    "cleanup": ["gemini-4-hydrogen", "gemini-3.1-flash-lite", "gemini-2.5-flash"],
-    "structuring": ["gemini-4-hydrogen", "gemini-2.5-pro", "gemini-2.5-flash"],
-    "wiki_ingest": ["gemini-4-hydrogen", "gemini-3.1-flash-lite", "gemini-2.5-flash"],
-    "ask_wiki": ["gemini-4-hydrogen", "gemini-2.5-pro", "gemini-2.5-flash"],
-    "teleprompter": ["gemini-3.5-transcribe-live", "gemini-2.5-flash-live"],
+    "transcription": ["gemini-3.5-transcribe", "gemini-3.5-flash"],
+    "cleanup": ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash"],
+    "structuring": ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash"],
+    "wiki_ingest": ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash"],
+    "ask_wiki": ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash"],
+    "teleprompter": ["gemini-transcribe-live-1", "gemini-3.5-transcribe-live"],
 }
+
+GeminiPlanTier = Literal["free", "paid"]
+DEFAULT_FREE_TIER_RECORDING_LIMIT_SECONDS = 300
+AUDIO_TOKENS_PER_SECOND = 32
 
 
 @dataclass(frozen=True)
@@ -241,16 +245,22 @@ def get_echolearning_models_dir() -> Path | None:
     return None
 
 
-def get_models_dir() -> Path:
-    """Resolves active models directory honoring explicit override or shared EchoLearning."""
+def get_models_dir(use_shared_override: bool | None = None) -> Path:
+    """Resolves active models directory honoring reuse_echolearning choice first."""
+    use_shared = (
+        use_shared_override
+        if use_shared_override is not None
+        else bool(load_settings(include_model_status=False).get("use_shared_echolearning_models", False))
+    )
+    echo_dir = get_echolearning_models_dir()
+    if use_shared:
+        return echo_dir if echo_dir is not None else (PROJECT_ROOT / "models")
+
     explicit = os.getenv("VOICENOTE_MODELS_DIR") or os.getenv("SHARED_MODELS_DIR")
     if explicit:
-        return resolve_project_path(explicit)
-    settings = load_settings(include_model_status=False)
-    if settings.get("use_shared_echolearning_models"):
-        echo_dir = get_echolearning_models_dir()
-        if echo_dir is not None:
-            return echo_dir
+        resolved = resolve_project_path(explicit)
+        if echo_dir is None or resolved != echo_dir.resolve():
+            return resolved
     return PROJECT_ROOT / "models"
 
 
@@ -331,6 +341,7 @@ def save_gemini_api_key(key: str) -> dict[str, Any]:
     os.chmod(tmp_path, 0o600)
     os.replace(tmp_path, key_path)
     os.chmod(key_path, 0o600)
+    _ensure_gemini_tier_default()
     return get_gemini_key_status()
 
 
@@ -393,8 +404,116 @@ def _default_settings() -> dict[str, Any]:
         "low_memory_saver": False,
         "use_shared_echolearning_models": False,
         "local_llm_tier": DEFAULT_LOCAL_LLM_ID,
+        "gemini_plan_tier": "free",
+        "auto_fallback_to_local": True,
+        "gemini_quota_profile": None,
         "task_routing": default_task_routing("local", DEFAULT_LOCAL_LLM_ID),
     }
+
+
+def _normalize_quota_profile(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    tier = str(raw.get("detected_tier") or "free").strip().lower()
+    if tier not in {"free", "paid"}:
+        tier = "free"
+    tpm_raw = raw.get("detected_stt_tpm")
+    detected_stt_tpm: int | None = None
+    if isinstance(tpm_raw, (int, float)) and not isinstance(tpm_raw, bool) and tpm_raw > 0:
+        detected_stt_tpm = int(tpm_raw)
+    last_event_raw = raw.get("last_quota_event_at")
+    last_event = str(last_event_raw) if last_event_raw else None
+    return {
+        "detected_tier": tier,
+        "detected_stt_tpm": detected_stt_tpm,
+        "last_quota_event_at": last_event,
+    }
+
+
+def compute_cloud_recording_limit_seconds(settings: dict[str, Any]) -> int | None:
+    """Computes safe single-clip duration cap when active STT is Gemini Free Tier."""
+    ai_mode = str(settings.get("ai_mode") or "local").lower()
+    if ai_mode == "local":
+        return None
+    routing = settings.get("task_routing") or {}
+    transcription_cfg = routing.get("transcription") or {}
+    active_stt_provider = str(transcription_cfg.get("provider") or "local").lower()
+    if active_stt_provider != "gemini":
+        return None
+
+    quota_profile = _normalize_quota_profile(settings.get("gemini_quota_profile"))
+    configured_tier = str(settings.get("gemini_plan_tier") or "free").strip().lower()
+    if configured_tier not in {"free", "paid"}:
+        configured_tier = "free"
+
+    detected_tier = quota_profile["detected_tier"] if quota_profile else None
+    effective_tier = "free" if detected_tier == "free" else configured_tier
+    if effective_tier == "paid":
+        return None
+
+    tpm = quota_profile.get("detected_stt_tpm") if quota_profile else None
+    if isinstance(tpm, int) and tpm > 0:
+        return min(
+            DEFAULT_FREE_TIER_RECORDING_LIMIT_SECONDS,
+            max(60, int(tpm * 0.96 // AUDIO_TOKENS_PER_SECOND)),
+        )
+    return DEFAULT_FREE_TIER_RECORDING_LIMIT_SECONDS
+
+
+def _write_settings_atomic(settings: dict[str, Any]) -> None:
+    settings_path = get_settings_path()
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = settings_path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(settings, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp_path, settings_path)
+
+
+def _ensure_gemini_tier_default() -> None:
+    """Persists gemini_plan_tier='free' if unset when saving a Gemini API key."""
+    path = get_settings_path()
+    raw_loaded: dict[str, Any] = {}
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                raw_loaded = loaded
+        except (OSError, json.JSONDecodeError):
+            raw_loaded = {}
+    if raw_loaded.get("gemini_plan_tier") in {"free", "paid"}:
+        return
+    current = load_settings(include_model_status=False)
+    current["gemini_plan_tier"] = "free"
+    current.pop("cloud_recording_limit_seconds", None)
+    _write_settings_atomic(current)
+
+
+def record_gemini_quota_event(
+    *,
+    detected_tier: str = "free",
+    detected_stt_tpm: int | None = None,
+    at: str | None = None,
+) -> dict[str, Any]:
+    """Persists reactive Gemini quota-tier telemetry from 429 QuotaFailure payloads."""
+    from datetime import UTC, datetime
+
+    tier = detected_tier.strip().lower()
+    if tier not in {"free", "paid"}:
+        tier = "free"
+    timestamp = at or datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    current = load_settings(include_model_status=False)
+    existing = _normalize_quota_profile(current.get("gemini_quota_profile"))
+    effective_tpm = detected_stt_tpm
+    if effective_tpm is None and existing is not None:
+        effective_tpm = existing.get("detected_stt_tpm")
+    profile = {
+        "detected_tier": tier,
+        "detected_stt_tpm": int(effective_tpm) if effective_tpm and effective_tpm > 0 else None,
+        "last_quota_event_at": timestamp,
+    }
+    current["gemini_quota_profile"] = profile
+    current.pop("cloud_recording_limit_seconds", None)
+    _write_settings_atomic(current)
+    return profile
 
 
 def _validate_task_routing(raw_routing: Any, fallback: dict[str, dict[str, str]]) -> dict[str, dict[str, str]]:
@@ -418,13 +537,36 @@ def _validate_task_routing(raw_routing: Any, fallback: dict[str, dict[str, str]]
     return result
 
 
+def _is_nonempty_file(path: Path | None) -> bool:
+    return bool(path is not None and path.is_file() and path.stat().st_size > 0)
+
+
+def get_whisper_models_status() -> dict[str, dict[str, bool]]:
+    """Reports Whisper Large-v3-Turbo and Tiny installation across local and EchoLearning dirs."""
+    local_dir = PROJECT_ROOT / "models"
+    echo_dir = get_echolearning_models_dir()
+    return {
+        "local": {
+            "large_installed": _is_nonempty_file(local_dir / "ggml-large-v3-turbo.bin"),
+            "tiny_installed": _is_nonempty_file(local_dir / "ggml-tiny.bin"),
+        },
+        "echo": {
+            "large_installed": _is_nonempty_file(echo_dir / "ggml-large-v3-turbo.bin") if echo_dir else False,
+            "tiny_installed": _is_nonempty_file(echo_dir / "ggml-tiny.bin") if echo_dir else False,
+        },
+    }
+
+
 def get_available_local_models_status(models_dir: Path | None = None) -> list[dict[str, Any]]:
     target_dir = models_dir or get_models_dir()
+    local_dir = PROJECT_ROOT / "models"
+    echo_dir = get_echolearning_models_dir()
     items: list[dict[str, Any]] = []
     for spec in LOCAL_LLM_CATALOG:
-        path = target_dir / spec.filename
         data = asdict(spec)
-        data["installed"] = path.is_file() and path.stat().st_size > 0
+        data["installed"] = _is_nonempty_file(target_dir / spec.filename)
+        data["installed_local"] = _is_nonempty_file(local_dir / spec.filename)
+        data["installed_echo"] = _is_nonempty_file(echo_dir / spec.filename) if echo_dir else False
         items.append(data)
     return items
 
@@ -452,20 +594,29 @@ def load_settings(*, include_model_status: bool = True) -> dict[str, Any]:
     if tier not in valid_tiers:
         tier = DEFAULT_LOCAL_LLM_ID
     settings["local_llm_tier"] = tier
+
+    plan_tier = str(settings.get("gemini_plan_tier") or "free").strip().lower()
+    settings["gemini_plan_tier"] = plan_tier if plan_tier in {"free", "paid"} else "free"
+    settings["auto_fallback_to_local"] = bool(settings.get("auto_fallback_to_local", True))
+    settings["gemini_quota_profile"] = _normalize_quota_profile(settings.get("gemini_quota_profile"))
+
     settings["task_routing"] = _validate_task_routing(
         settings.get("task_routing"),
         default_task_routing(settings["ai_mode"], tier),
     )
+    settings["cloud_recording_limit_seconds"] = compute_cloud_recording_limit_seconds(settings)
 
     if include_model_status:
         settings["gemini_key"] = get_gemini_key_status()
         settings["available_local_models"] = get_available_local_models_status()
+        settings["whisper_models_status"] = get_whisper_models_status()
         settings["available_gemini_models"] = AVAILABLE_GEMINI_MODELS
     return settings
 
 
 def save_settings(patch: dict[str, Any]) -> dict[str, Any]:
     current = load_settings(include_model_status=False)
+    current.pop("cloud_recording_limit_seconds", None)
     for key in (
         "onboarding_completed",
         "ui_language",
@@ -474,9 +625,14 @@ def save_settings(patch: dict[str, Any]) -> dict[str, Any]:
         "low_memory_saver",
         "use_shared_echolearning_models",
         "local_llm_tier",
+        "gemini_plan_tier",
+        "auto_fallback_to_local",
     ):
         if key in patch and patch[key] is not None:
             current[key] = patch[key]
+
+    if "gemini_quota_profile" in patch:
+        current["gemini_quota_profile"] = _normalize_quota_profile(patch["gemini_quota_profile"])
 
     if current["ui_language"] not in SUPPORTED_LANGUAGES:
         raise ValueError(f"Unsupported ui_language: {current['ui_language']}")
@@ -484,6 +640,9 @@ def save_settings(patch: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f"Unsupported speaking_language: {current['speaking_language']}")
     if current["ai_mode"] not in {"local", "cloud", "hybrid"}:
         raise ValueError(f"Unsupported ai_mode: {current['ai_mode']}")
+    if current["gemini_plan_tier"] not in {"free", "paid"}:
+        raise ValueError(f"Unsupported gemini_plan_tier: {current['gemini_plan_tier']}")
+    current["auto_fallback_to_local"] = bool(current["auto_fallback_to_local"])
 
     valid_tiers = {m.id for m in LOCAL_LLM_CATALOG}
     if current["local_llm_tier"] not in valid_tiers:
@@ -495,17 +654,19 @@ def save_settings(patch: dict[str, Any]) -> dict[str, Any]:
                 patch["ai_mode"],
                 current["local_llm_tier"],
             )
+    if "local_llm_tier" in patch and "task_routing" not in patch:
+        new_tier = current["local_llm_tier"]
+        for task_name in ("cleanup", "structuring", "wiki_ingest", "ask_wiki"):
+            entry = current["task_routing"].get(task_name)
+            if isinstance(entry, dict) and entry.get("provider") == "local":
+                entry["model"] = new_tier
     if "task_routing" in patch and patch["task_routing"] is not None:
         current["task_routing"] = _validate_task_routing(
             patch["task_routing"],
             current["task_routing"],
         )
 
-    settings_path = get_settings_path()
-    settings_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = settings_path.with_suffix(".json.tmp")
-    tmp_path.write_text(json.dumps(current, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp_path, settings_path)
+    _write_settings_atomic(current)
     return load_settings(include_model_status=True)
 
 
@@ -581,7 +742,12 @@ def detect_hardware() -> dict[str, Any]:
     ram_gb = _detect_ram_gb()
     arch = platform.machine()
     free_disk_gb = int(shutil.disk_usage(PROJECT_ROOT).free // (1024**3))
-    recommended_ctx_size = 8192 if ram_gb <= 20 else (16384 if ram_gb < 32 else 65536)
+    if arch == "arm64":
+        recommended_ctx_size = 8192 if ram_gb <= 20 else (16384 if ram_gb < 32 else 65536)
+    else:
+        # CPU-only x86_64: keep KV cache RAM & cold-load time lean
+        recommended_ctx_size = 8192 if ram_gb <= 20 else 16384
+    recommended_parallel = 2 if ram_gb >= 20 else 1
     echo_dir = get_echolearning_models_dir()
     echo_found = False
     if echo_dir is not None:
@@ -597,6 +763,7 @@ def detect_hardware() -> dict[str, Any]:
         "free_disk_gb": free_disk_gb,
         "recommended_model": DEFAULT_LOCAL_LLM_ID,
         "recommended_ctx_size": recommended_ctx_size,
+        "recommended_parallel": recommended_parallel,
         "echolearning_models_found": echo_found,
         "echolearning_models_dir": str(echo_dir) if echo_dir else None,
     }

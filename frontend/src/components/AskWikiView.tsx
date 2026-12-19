@@ -5,12 +5,14 @@ import {
   Check,
   Copy,
   FilePlus2,
+  Loader2,
   MonitorPlay,
   Send,
   Sparkles,
   X,
 } from 'lucide-react';
 import { apiClient } from '@/api/client';
+import { MarkdownReader } from '@/components/MarkdownReader';
 import { useI18n } from '@/i18n';
 import type {
   AskWikiCitation,
@@ -40,8 +42,12 @@ export const AskWikiView: React.FC<AskWikiViewProps> = ({
   const { t } = useI18n();
   const [prompt, setPrompt] = useState(initialPrompt);
   const [isAsking, setIsAsking] = useState(false);
+  const [progressPct, setProgressPct] = useState(0);
+  const [progressMsg, setProgressMsg] = useState<string | null>(null);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [result, setResult] = useState<AskWikiResult | null>(null);
   const [streamingText, setStreamingText] = useState('');
+  const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [previewNote, setPreviewNote] = useState<SavedNoteDetail | null>(null);
@@ -62,8 +68,12 @@ export const AskWikiView: React.FC<AskWikiViewProps> = ({
     const trimmed = queryText.trim();
     if (!trimmed) return;
     setErrorMsg(null);
+    setNoticeMsg(null);
     setSavedToast(null);
     setIsAsking(true);
+    setProgressPct(8);
+    setElapsedSeconds(0);
+    setProgressMsg(t('askWiki.searching'));
     setStreamingText('');
     setResult(null);
 
@@ -77,6 +87,20 @@ export const AskWikiView: React.FC<AskWikiViewProps> = ({
       await apiClient.askWikiStream(
         { prompt: trimmed, mode: isRemix ? 'remix' : 'qa' },
         {
+          onProgress: (payload) => {
+            if (typeof payload.pct === 'number') {
+              setProgressPct(Math.min(100, Math.max(0, payload.pct)));
+            }
+            if (typeof payload.elapsed_seconds === 'number') {
+              setElapsedSeconds(payload.elapsed_seconds);
+            }
+            if (typeof payload.message === 'string' && payload.message.trim()) {
+              setProgressMsg(payload.message);
+            }
+          },
+          onNotice: (payload) => {
+            setNoticeMsg(payload.message || t('studio.fallbackNoticeDefault'));
+          },
           onToken: (tok) => {
             acc += tok;
             setStreamingText(acc);
@@ -85,6 +109,7 @@ export const AskWikiView: React.FC<AskWikiViewProps> = ({
             const parsed = payload as unknown as AskWikiResult;
             if (parsed && typeof parsed.answer === 'string') {
               gotDoneResult = true;
+              setProgressPct(100);
               setResult(parsed);
             }
           },
@@ -111,6 +136,9 @@ export const AskWikiView: React.FC<AskWikiViewProps> = ({
       }
     } finally {
       setIsAsking(false);
+      setProgressPct(0);
+      setProgressMsg(null);
+      setElapsedSeconds(0);
     }
   };
 
@@ -249,6 +277,31 @@ export const AskWikiView: React.FC<AskWikiViewProps> = ({
             </div>
           )}
 
+          {noticeMsg && (
+            <div
+              role="status"
+              aria-live="polite"
+              data-testid="askwiki-fallback-notice"
+              className="flex items-start justify-between gap-2.5 rounded-[8px] border border-[#b8732a]/30 bg-[#fdf5eb] px-4 py-3 text-xs text-[#8f5414]"
+            >
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#b8732a]" aria-hidden="true" />
+                <span>
+                  <strong className="font-semibold">{t('studio.noticeLabel')}:</strong>{' '}
+                  {noticeMsg}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setNoticeMsg(null)}
+                aria-label={t('common.dismiss')}
+                className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] text-[#8f5414] hover:bg-[#b8732a]/15"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          )}
+
           {errorMsg && (
             <div
               role="alert"
@@ -320,15 +373,46 @@ export const AskWikiView: React.FC<AskWikiViewProps> = ({
               )}
             </div>
 
+            {isAsking && (
+              <div
+                role="status"
+                aria-live="polite"
+                data-testid="askwiki-progress-panel"
+                className="hairline-border mt-4 rounded-[8px] bg-[#f1faee] p-3.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="inline-flex items-center gap-2 font-medium text-[#1a2332]">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#2d8b8b]" aria-hidden="true" />
+                    <span>{progressMsg ?? t('askWiki.searching')}</span>
+                  </span>
+                  <span className="tabular-nums font-medium text-[#2d8b8b]">
+                    {Math.round(progressPct)}%
+                    {elapsedSeconds > 0
+                      ? ` · ${t('studio.elapsedSeconds', { seconds: elapsedSeconds })}`
+                      : ''}
+                  </span>
+                </div>
+                <progress
+                  data-testid="askwiki-progress-bar"
+                  className="studio-progress mt-2 block h-2.5 w-full"
+                  max={100}
+                  value={Math.min(100, Math.max(4, progressPct))}
+                  aria-label={progressMsg ?? t('askWiki.searching')}
+                />
+              </div>
+            )}
+
             {!answerText ? (
               <p className="py-8 text-center text-sm text-[#4a5b6c]">
-                {isAsking ? t('askWiki.searching') : t('askWiki.noAnswerYet')}
+                {isAsking ? t('askWiki.waitingForAnswer') : t('askWiki.noAnswerYet')}
               </p>
             ) : (
               <div className="mt-4 space-y-4">
-                <div className="max-w-[72ch] whitespace-pre-wrap font-body text-[15px] leading-[1.7] text-[#1a2332]">
-                  {answerText}
-                </div>
+                <MarkdownReader
+                  content={answerText}
+                  citations={result?.citations}
+                  onCitationClick={handleOpenCitation}
+                />
 
                 {result?.citations && result.citations.length > 0 && (
                   <div className="border-t border-[#1a2332]/10 pt-4">
@@ -389,9 +473,12 @@ export const AskWikiView: React.FC<AskWikiViewProps> = ({
                   {previewNote.date.slice(0, 10)} · {previewNote.language}
                 </p>
               </div>
-              <pre className="hairline-border max-h-80 overflow-y-auto whitespace-pre-wrap rounded-[4px] bg-[#f1faee] p-3 font-body text-xs leading-relaxed text-[#1a2332]">
-                {previewNote.final_transcript || previewNote.raw_markdown}
-              </pre>
+              <div className="hairline-border max-h-80 overflow-y-auto rounded-[4px] bg-[#f1faee] p-3">
+                <MarkdownReader
+                  content={previewNote.final_transcript || previewNote.raw_markdown}
+                  compact
+                />
+              </div>
               <button
                 type="button"
                 onClick={() => onOpenNote(previewNote.id)}

@@ -2,15 +2,25 @@ import type { UILocale } from '@/i18n';
 
 export type SpeakingLanguage = 'en' | 'ja' | 'zh-Hant' | 'zh-Hans';
 export type AIMode = 'local' | 'cloud' | 'hybrid';
+export type GeminiPlanTier = 'free' | 'paid';
+export type ProviderOverride = 'local' | 'gemini';
 export type IngestionStatus = 'not_ingested' | 'ingested';
 
-export type TemplateId =
+export interface GeminiQuotaProfile {
+  detected_tier: GeminiPlanTier;
+  detected_stt_tpm: number | null;
+  last_quota_event_at: string | null;
+}
+
+export type BuiltinTemplateId =
   | 'default_hook_middle_end'
   | 'youtube_tutorial'
   | 'reporting_asset_overview'
   | 'short_form_60s'
   | 'storytelling'
   | 'custom';
+
+export type TemplateId = BuiltinTemplateId | (string & {});
 
 export type AppView =
   | 'home'
@@ -41,25 +51,27 @@ export interface HardwareProfile {
   echolearning_models_dir: string | null;
 }
 
+export type ServiceHealthState = 'ready' | 'loading' | 'unavailable' | 'ok' | 'healthy' | string;
+
 export interface HealthStatus {
   ready: boolean;
   app: string;
   version: string;
   port: number;
   llm: {
-    status: string;
+    status: ServiceHealthState;
     url: string;
     shared: boolean;
     active_model: string | null;
     models: string[];
   };
   whisper: {
-    status: string;
+    status: ServiceHealthState;
     url: string;
     shared: boolean;
   };
   teleprompter_whisper: {
-    status: string;
+    status: ServiceHealthState;
     url: string;
   };
   cloud: {
@@ -82,7 +94,14 @@ export interface LocalModelOption {
   ram_gb: number;
   min_ram_gb: number;
   installed: boolean;
+  installed_local?: boolean;
+  installed_echo?: boolean;
   recommended: boolean;
+}
+
+export interface WhisperModelsStatus {
+  local: { large_installed: boolean; tiny_installed: boolean };
+  echo: { large_installed: boolean; tiny_installed: boolean };
 }
 
 export interface AppSettings {
@@ -90,6 +109,10 @@ export interface AppSettings {
   ui_language: UILocale;
   speaking_language: SpeakingLanguage;
   ai_mode: AIMode;
+  gemini_plan_tier?: GeminiPlanTier;
+  auto_fallback_to_local?: boolean;
+  gemini_quota_profile?: GeminiQuotaProfile | null;
+  cloud_recording_limit_seconds?: number | null;
   low_memory_saver: boolean;
   use_shared_echolearning_models: boolean;
   local_llm_tier: string;
@@ -100,13 +123,29 @@ export interface AppSettings {
     source: string | null;
   };
   available_local_models: LocalModelOption[];
+  whisper_models_status?: WhisperModelsStatus;
   available_gemini_models: Record<TaskRouteKey, string[]>;
+}
+
+export interface StudioDraftEdits {
+  draftId: string | null;
+  titleInput: string;
+  tagsInput: string;
+  cleanedDraftText: string;
+  structuredScriptText: string;
+  selectedTemplate: TemplateId;
+  customOutline: string;
+  activeStage: 'capture' | 'stage1' | 'stage2';
+  stage1ProviderOverride: '' | ProviderOverride;
+  stage2ProviderOverride: '' | ProviderOverride;
 }
 
 export interface ModelDownloadStatus {
   job_id: string;
   status: string;
+  stage?: string;
   current_file: string | null;
+  selected_model_id?: string | null;
   progress_pct: number;
   bytes_downloaded: number;
   bytes_total: number;
@@ -118,6 +157,20 @@ export interface TemplateDefinition {
   name: string;
   description: string;
   sections: string[];
+  is_builtin?: boolean;
+  is_customized?: boolean;
+}
+
+export interface TemplatePayload {
+  name: string;
+  description: string;
+  sections: string[];
+}
+
+export interface DeleteTemplateResult {
+  deleted: boolean;
+  reset_builtin: boolean;
+  templates: TemplateDefinition[];
 }
 
 export interface AudioClipItem {
@@ -175,6 +228,12 @@ export interface IngestNoteResult {
   note: SavedNoteDetail;
   source_id: string;
   wiki_pages_updated: string[];
+}
+
+export interface DeleteNoteResult {
+  deleted: boolean;
+  note_id: string;
+  cleaned_wiki_files: string[];
 }
 
 export interface WikiStats {
@@ -239,7 +298,17 @@ export interface TeleprompterCueMessage {
   matched_text: string;
   confidence: number;
   off_script: boolean;
+  heard_text?: string;
+  tracker_engine?: string;
 }
+
+export interface TeleprompterNoticeMessage {
+  type: 'notice';
+  code: string;
+  message: string;
+}
+
+export type TeleprompterWsMessage = TeleprompterCueMessage | TeleprompterNoticeMessage;
 
 export interface TeleprompterOpenTarget {
   title: string;
