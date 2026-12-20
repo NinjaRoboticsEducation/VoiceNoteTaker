@@ -33,6 +33,7 @@ TaskName = Literal[
     "wiki_ingest",
     "ask_wiki",
     "teleprompter",
+    "summary",
 ]
 
 VALID_GEMINI_MODEL_RE = re.compile(r"^gemini-[a-z0-9._-]{3,64}$", re.IGNORECASE)
@@ -68,6 +69,7 @@ AVAILABLE_GEMINI_MODELS: dict[str, list[str]] = {
     "wiki_ingest": ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash"],
     "ask_wiki": ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash"],
     "teleprompter": ["gemini-transcribe-live-1", "gemini-3.5-transcribe-live"],
+    "summary": ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash"],
 }
 
 GeminiPlanTier = Literal["free", "paid"]
@@ -217,6 +219,10 @@ def get_notes_wiki_dir() -> Path:
     if raw:
         return resolve_project_path(raw)
     return get_data_dir() / "notes_wiki"
+
+
+def get_note_summaries_dir() -> Path:
+    return get_data_dir() / "note_summaries"
 
 
 def get_temp_audio_dir() -> Path:
@@ -384,6 +390,7 @@ def default_task_routing(ai_mode: AIMode = "local", local_llm_tier: str = DEFAUL
             "wiki_ingest": {"provider": "gemini", "model": GEMINI_HYDROGEN_MODEL},
             "ask_wiki": {"provider": "gemini", "model": GEMINI_HYDROGEN_MODEL},
             "teleprompter": {"provider": "gemini", "model": GEMINI_LIVE_MODEL},
+            "summary": {"provider": "gemini", "model": GEMINI_HYDROGEN_MODEL},
         }
     return {
         "transcription": {"provider": "local", "model": "whisper-large-v3-turbo"},
@@ -392,6 +399,7 @@ def default_task_routing(ai_mode: AIMode = "local", local_llm_tier: str = DEFAUL
         "wiki_ingest": {"provider": "local", "model": local_llm_tier},
         "ask_wiki": {"provider": "local", "model": local_llm_tier},
         "teleprompter": {"provider": "local", "model": "whisper-tiny"},
+        "summary": {"provider": "local", "model": local_llm_tier},
     }
 
 
@@ -656,7 +664,7 @@ def save_settings(patch: dict[str, Any]) -> dict[str, Any]:
             )
     if "local_llm_tier" in patch and "task_routing" not in patch:
         new_tier = current["local_llm_tier"]
-        for task_name in ("cleanup", "structuring", "wiki_ingest", "ask_wiki"):
+        for task_name in ("cleanup", "structuring", "wiki_ingest", "ask_wiki", "summary"):
             entry = current["task_routing"].get(task_name)
             if isinstance(entry, dict) and entry.get("provider") == "local":
                 entry["model"] = new_tier
@@ -809,3 +817,87 @@ def is_pid_alive(pid: int) -> bool:
         return True
     except OSError:
         return False
+
+
+def _read_pid_command(pid: int) -> str:
+    """Returns the full command line for a PID on POSIX systems, or empty string on error."""
+    if pid <= 0 or platform.system() == "Windows":
+        return ""
+    try:
+        return subprocess.check_output(
+            ["ps", "-ww", "-p", str(pid), "-o", "command="],
+            text=True,
+            timeout=2,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def verify_owned_pid_command(pid: int, service_name: str) -> bool:
+    """Verifies a PID belongs to VoiceNoteTaker or its managed local AI binaries."""
+    if pid <= 0 or not is_pid_alive(pid):
+        return False
+    cmd = _read_pid_command(pid)
+    if not cmd:
+        return False
+    lower = cmd.lower()
+    svc = (service_name or "").strip().lower()
+    if svc == "llama":
+        return "llama-server" in lower
+    if svc in {"whisper", "whisper_tiny"}:
+        return "whisper-server" in lower
+    if svc == "launcher":
+        return "start.sh" in lower
+    markers = (
+        str(PROJECT_ROOT).lower(),
+        "voicenotetaker",
+        "llama-server",
+        "whisper-server",
+        "start.sh",
+    )
+    return any(marker in lower for marker in markers)
+
+
+def stop_owned_launcher_lock() -> bool:
+    """Stops a verified owned start.sh launcher recorded in .pids/launcher.lock/owner."""
+    import signal
+    import time
+
+    lock_dir = get_pids_dir() / "launcher.lock"
+    owner_file = lock_dir / "owner"
+    if not lock_dir.exists():
+        return False
+
+    stopped = False
+    pid: int | None = None
+    if owner_file.is_file():
+        try:
+            raw = owner_file.read_text(encoding="utf-8").strip().splitlines()[0].strip()
+            parsed = int(raw)
+            if parsed > 0:
+                pid = parsed
+        except (OSError, ValueError, IndexError):
+            pid = None
+
+    if pid is not None and is_pid_alive(pid):
+        cmd = _read_pid_command(pid).lower()
+        if "start.sh" in cmd:
+            try:
+                os.kill(pid, signal.SIGTERM)
+                stopped = True
+            except OSError:
+                stopped = False
+            if stopped:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and is_pid_alive(pid):
+                    time.sleep(0.15)
+                if is_pid_alive(pid):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+
+    owner_file.unlink(missing_ok=True)
+    shutil.rmtree(lock_dir, ignore_errors=True)
+    return stopped

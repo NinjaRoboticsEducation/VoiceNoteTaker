@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import signal
 import time
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
@@ -18,6 +20,7 @@ from fastapi import (
     Form,
     HTTPException,
     Query,
+    Request,
     UploadFile,
     WebSocket,
     WebSocketDisconnect,
@@ -43,6 +46,7 @@ from .templates_store import (
     update_template,
 )
 from .wiki.service import PersonalWikiService
+from .wiki.summaries import generate_note_summary
 
 if not logging.getLogger().handlers:
     logging.basicConfig(
@@ -151,6 +155,14 @@ class TemplateUpsertRequest(BaseModel):
     sections: list[str] = Field(default_factory=list)
 
 
+class SystemShutdownRequest(BaseModel):
+    confirm: bool = False
+
+
+class NoteSummaryRequest(BaseModel):
+    provider_override: str | None = None
+
+
 def _sse(event_name: str, payload: dict[str, Any]) -> str:
     body = {"event": event_name, **payload}
     return f"event: {event_name}\ndata: {json.dumps(body, ensure_ascii=False)}\n\n"
@@ -162,10 +174,15 @@ async def _stream_workflow_step(
     initial_message: str,
     runner_coro_factory: Callable[[Callable[[dict[str, Any]], Awaitable[None]]], Awaitable[dict[str, Any]]],
     text_field: str,
-    idle_timeout_seconds: float = 180.0,
+    idle_timeout_seconds: float | None = None,
     max_duration_seconds: float = 3600.0,
 ) -> AsyncGenerator[str, None]:
     """Runs a resumable ADK workflow step with activity-based idle timeout and live SSE events."""
+    effective_idle_timeout = (
+        float(idle_timeout_seconds)
+        if idle_timeout_seconds is not None
+        else float(os.getenv("VOICENOTE_STREAM_IDLE_TIMEOUT_SEC", "600.0"))
+    )
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     started_at = time.monotonic()
     last_activity_at = started_at
@@ -212,14 +229,14 @@ async def _stream_workflow_step(
                 now = time.monotonic()
                 elapsed_float = now - started_at
                 idle_float = now - last_activity_at
-                if idle_float >= idle_timeout_seconds:
+                if idle_float >= effective_idle_timeout:
                     if not task.done():
                         task.cancel()
                     yield _sse(
                         "error",
                         {
                             "detail": (
-                                f"AI processing stalled with no progress for {int(idle_timeout_seconds)}s. "
+                                f"AI processing stalled with no progress for {int(effective_idle_timeout)}s. "
                                 "Completed chunks are cached — please retry or switch AI mode."
                             )
                         },
@@ -370,6 +387,69 @@ def create_app(
             },
             "cloud": config.get_gemini_key_status(),
             "hardware": config.detect_hardware(),
+        }
+
+    @app.get("/api/system/services")
+    async def get_system_services() -> dict[str, Any]:
+        info = await active_server_manager.inspect_system_services(active_router)
+        jobs_map = getattr(active_downloads, "_jobs", {})
+        downloads_running = any(
+            getattr(job, "status", "") in {"queued", "running"} for job in jobs_map.values()
+        )
+        return {
+            **info,
+            "active_jobs": {
+                "downloads_running": downloads_running,
+                "teleprompter_active": active_teleprompter.is_whisper_tiny_running(),
+            },
+        }
+
+    @app.post("/api/system/shutdown")
+    async def post_system_shutdown(
+        request: Request, req: SystemShutdownRequest | None = None
+    ) -> dict[str, Any]:
+        client_host = (request.client.host if request.client else "").strip().lower()
+        allowed_hosts = {"127.0.0.1", "::1", "localhost", "testclient"}
+        if client_host not in allowed_hosts:
+            raise HTTPException(
+                status_code=403,
+                detail="System shutdown is restricted to loopback connections.",
+            )
+        if req is None or req.confirm is not True:
+            raise HTTPException(
+                status_code=400,
+                detail="Explicit confirmation {'confirm': true} is required to power off.",
+            )
+
+        info = await active_server_manager.inspect_system_services(active_router)
+        stopping_services = [
+            str(svc["id"]) for svc in info["owned_services"] if svc.get("running")
+        ]
+        untouched_shared = list(info["shared_services"])
+
+        async def _deferred_shutdown() -> None:
+            await asyncio.sleep(0.35)
+            try:
+                active_teleprompter.stop_whisper_tiny()
+            except Exception as exc:
+                logger.warning("Failed to stop whisper_tiny during shutdown: %s", exc)
+            try:
+                active_server_manager.shutdown_owned_ai_services()
+            except Exception as exc:
+                logger.warning("Failed to stop owned AI services during shutdown: %s", exc)
+            try:
+                config.stop_owned_launcher_lock()
+            except Exception as exc:
+                logger.warning("Failed to clean launcher lock during shutdown: %s", exc)
+            config.clear_owned_pid("app")
+            if os.getenv("VOICENOTE_TEST_DISABLE_SELF_KILL") != "1":
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        app.state._shutdown_task = asyncio.create_task(_deferred_shutdown())
+        return {
+            "shutting_down": True,
+            "stopping_services": stopping_services,
+            "untouched_shared_services": untouched_shared,
         }
 
     @app.get("/api/settings")
@@ -673,6 +753,151 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/notes/{note_id}/summary")
+    async def post_note_summary(
+        note_id: str, req: NoteSummaryRequest | None = None
+    ) -> dict[str, Any]:
+        try:
+            note = active_wiki.get_note(note_id)
+            provider_override = req.provider_override if req else None
+            summary = await generate_note_summary(
+                note,
+                active_router,
+                provider_override=provider_override,
+            )
+            updated_note = active_wiki.get_note(note_id)
+            return {
+                "note_id": updated_note["id"],
+                "summary": summary,
+                "note": updated_note,
+            }
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except LocalNetworkViolationError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/notes/{note_id}/summary/stream")
+    async def post_note_summary_stream(
+        note_id: str, req: NoteSummaryRequest | None = None
+    ) -> StreamingResponse:
+        provider_override = req.provider_override if req else None
+
+        async def _events() -> AsyncGenerator[str, None]:
+            queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+            started_at = time.monotonic()
+            current_stage = "summarizing"
+            current_message = "Generating quick-recall summary with AI..."
+            current_pct = 8
+            result_holder: dict[str, Any] = {}
+            error_holder: dict[str, BaseException] = {}
+
+            async def _on_progress(payload: dict[str, Any]) -> None:
+                await queue.put({"_kind": "progress", **payload})
+
+            async def _on_notice(payload: dict[str, Any]) -> None:
+                await queue.put({"_kind": "notice", **payload})
+
+            async def _run() -> None:
+                try:
+                    note = active_wiki.get_note(note_id)
+                    summary = await generate_note_summary(
+                        note,
+                        active_router,
+                        provider_override=provider_override,
+                        progress_cb=_on_progress,
+                        notice_cb=_on_notice,
+                    )
+                    updated_note = active_wiki.get_note(note_id)
+                    result_holder["result"] = {
+                        "note_id": updated_note["id"],
+                        "summary": summary,
+                        "note": updated_note,
+                    }
+                except BaseException as exc:  # noqa: BLE001
+                    error_holder["error"] = exc
+                finally:
+                    await queue.put({"_kind": "done"})
+
+            task = asyncio.create_task(_run())
+            yield _sse(
+                "progress",
+                {
+                    "stage": current_stage,
+                    "pct": current_pct,
+                    "message": current_message,
+                    "elapsed_seconds": 0,
+                },
+            )
+            try:
+                while True:
+                    try:
+                        item = await asyncio.wait_for(queue.get(), timeout=2.0)
+                    except TimeoutError:
+                        elapsed = int(time.monotonic() - started_at)
+                        if current_stage == "summarizing" and current_pct < 82:
+                            current_pct = min(82, current_pct + 4)
+                        yield _sse(
+                            "progress",
+                            {
+                                "stage": current_stage,
+                                "pct": current_pct,
+                                "message": current_message,
+                                "elapsed_seconds": elapsed,
+                            },
+                        )
+                        continue
+
+                    kind = item.pop("_kind", "")
+                    if kind == "notice":
+                        item.pop("event", None)
+                        yield _sse("notice", item)
+                    elif kind == "progress":
+                        current_stage = str(item.get("stage") or current_stage)
+                        current_message = str(item.get("message") or current_message)
+                        pct_val = item.get("pct")
+                        if isinstance(pct_val, (int, float)):
+                            current_pct = max(current_pct, int(pct_val))
+                        yield _sse(
+                            "progress",
+                            {
+                                **item,
+                                "stage": current_stage,
+                                "pct": current_pct,
+                                "message": current_message,
+                                "elapsed_seconds": int(time.monotonic() - started_at),
+                            },
+                        )
+                    elif kind == "done":
+                        break
+            finally:
+                if not task.done():
+                    task.cancel()
+
+            if "error" in error_holder:
+                yield _sse("error", {"detail": str(error_holder["error"])})
+                return
+
+            yield _sse(
+                "progress",
+                {
+                    "stage": "complete",
+                    "pct": 100,
+                    "message": "Complete",
+                    "elapsed_seconds": int(time.monotonic() - started_at),
+                },
+            )
+            yield _sse("done", result_holder["result"])
+
+        return StreamingResponse(
+            _events(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @app.post("/api/notes/{note_id}/ingest")
     async def post_ingest_note(note_id: str) -> dict[str, Any]:

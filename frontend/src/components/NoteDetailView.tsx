@@ -1,21 +1,29 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
   BookOpenCheck,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock3,
   Copy,
   Loader2,
   Lock,
   MonitorPlay,
+  Sparkles,
   X,
 } from 'lucide-react';
 import { apiClient, SseStreamError } from '@/api/client';
 import { MarkdownReader } from '@/components/MarkdownReader';
 import { useI18n } from '@/i18n';
-import type { IngestNoteResult, SavedNoteDetail, TeleprompterOpenTarget } from '@/types/api';
+import type {
+  IngestNoteResult,
+  NoteSummaryResult,
+  SavedNoteDetail,
+  TeleprompterOpenTarget,
+} from '@/types/api';
 
 interface NoteDetailViewProps {
   note: SavedNoteDetail | null;
@@ -37,11 +45,34 @@ export const NoteDetailView: React.FC<NoteDetailViewProps> = ({
   const [ingestElapsedSeconds, setIngestElapsedSeconds] = useState(0);
   const [ingestNotice, setIngestNotice] = useState<string | null>(null);
   const [ingestError, setIngestError] = useState<string | null>(null);
+  const [isSummarizing, setIsSummarizing] = useState(false);
+  const [summaryProgressPct, setSummaryProgressPct] = useState(0);
+  const [summaryProgressMsg, setSummaryProgressMsg] = useState<string | null>(null);
+  const [summaryElapsedSeconds, setSummaryElapsedSeconds] = useState(0);
+  const [summaryNotice, setSummaryNotice] = useState<string | null>(null);
+  const [summaryError, setSummaryError] = useState<string | null>(null);
+  const [summaryCollapsed, setSummaryCollapsed] = useState(false);
+  const [summaryCopyState, setSummaryCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const [viewMode, setViewMode] = useState<'formatted' | 'raw'>('formatted');
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const [linkedPages, setLinkedPages] = useState<string[]>([]);
   const copyTimerRef = useRef<number | null>(null);
+  const summaryCopyTimerRef = useRef<number | null>(null);
   const scriptRef = useRef<HTMLPreElement | null>(null);
+
+  useEffect(() => {
+    setSummaryNotice(null);
+    setSummaryError(null);
+    setSummaryCollapsed(false);
+    setSummaryCopyState('idle');
+  }, [note?.id]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+      if (summaryCopyTimerRef.current) window.clearTimeout(summaryCopyTimerRef.current);
+    };
+  }, []);
 
   if (!note) {
     return (
@@ -128,6 +159,95 @@ export const NoteDetailView: React.FC<NoteDetailViewProps> = ({
     }
   };
 
+  const handleGenerateSummary = async () => {
+    setIsSummarizing(true);
+    setSummaryError(null);
+    setSummaryNotice(null);
+    setSummaryProgressPct(8);
+    setSummaryElapsedSeconds(0);
+    setSummaryProgressMsg(t('noteDetail.summarizingBtn'));
+    setSummaryCollapsed(false);
+
+    let receivedStreamEvent = false;
+    let receivedDone = false;
+
+    try {
+      await apiClient.generateNoteSummaryStream(note.id, {
+        onProgress: (payload) => {
+          receivedStreamEvent = true;
+          if (typeof payload.pct === 'number') {
+            setSummaryProgressPct(Math.min(100, Math.max(0, payload.pct)));
+          }
+          if (typeof payload.elapsed_seconds === 'number') {
+            setSummaryElapsedSeconds(payload.elapsed_seconds);
+          }
+          if (typeof payload.message === 'string' && payload.message.trim()) {
+            setSummaryProgressMsg(payload.message);
+          }
+        },
+        onNotice: (payload) => {
+          receivedStreamEvent = true;
+          setSummaryNotice(payload.message || t('studio.fallbackNoticeDefault'));
+        },
+        onDone: (payload) => {
+          receivedStreamEvent = true;
+          const res = payload as unknown as Partial<NoteSummaryResult>;
+          if (res && res.note) {
+            receivedDone = true;
+            setSummaryProgressPct(100);
+            onNoteUpdated(res.note);
+          } else if (res && res.summary) {
+            receivedDone = true;
+            setSummaryProgressPct(100);
+            onNoteUpdated({ ...note, ai_summary: res.summary });
+          }
+        },
+        onError: (msg) => {
+          receivedStreamEvent = true;
+          setSummaryError(msg);
+        },
+      });
+
+      if (!receivedDone) {
+        const refreshed = await apiClient.getNote(note.id);
+        onNoteUpdated(refreshed);
+      }
+    } catch (err) {
+      if (err instanceof SseStreamError || receivedStreamEvent) {
+        setSummaryError(err instanceof Error ? err.message : 'Summary generation failed');
+      } else {
+        // Transport-level fallback to non-streaming POST /summary
+        try {
+          const res = await apiClient.generateNoteSummary(note.id);
+          setSummaryProgressPct(100);
+          onNoteUpdated(res.note);
+        } catch (fallbackErr) {
+          setSummaryError(
+            fallbackErr instanceof Error ? fallbackErr.message : 'Summary generation failed',
+          );
+        }
+      }
+    } finally {
+      setIsSummarizing(false);
+      setSummaryProgressPct(0);
+      setSummaryProgressMsg(null);
+      setSummaryElapsedSeconds(0);
+    }
+  };
+
+  const handleCopySummary = async () => {
+    const markdown = note.ai_summary?.summary_markdown;
+    if (!markdown) return;
+    if (summaryCopyTimerRef.current) window.clearTimeout(summaryCopyTimerRef.current);
+    try {
+      await navigator.clipboard.writeText(markdown);
+      setSummaryCopyState('copied');
+    } catch {
+      setSummaryCopyState('failed');
+    }
+    summaryCopyTimerRef.current = window.setTimeout(() => setSummaryCopyState('idle'), 2000);
+  };
+
   const handleCopy = async () => {
     const text = note.final_transcript || note.raw_markdown;
     if (!text) return;
@@ -184,6 +304,27 @@ export const NoteDetailView: React.FC<NoteDetailViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-testid="generate-summary-btn"
+              onClick={handleGenerateSummary}
+              disabled={isSummarizing}
+              className="hairline-border inline-flex items-center gap-1.5 rounded-[4px] bg-[#f1faee] px-4 py-2 text-xs font-medium text-[#1a2332] hover:bg-[#a8dadc]/35 disabled:opacity-50"
+            >
+              {isSummarizing ? (
+                <Loader2 className="h-4 w-4 animate-spin text-[#2d8b8b]" aria-hidden="true" />
+              ) : (
+                <Sparkles className="h-4 w-4 text-[#2d8b8b]" aria-hidden="true" />
+              )}
+              <span>
+                {isSummarizing
+                  ? t('noteDetail.summarizingBtn')
+                  : note.ai_summary
+                    ? t('noteDetail.regenerateSummaryBtn')
+                    : t('noteDetail.generateSummaryBtn')}
+              </span>
+            </button>
+
             {!isIngested && (
               <button
                 type="button"
@@ -215,6 +356,65 @@ export const NoteDetailView: React.FC<NoteDetailViewProps> = ({
             </button>
           </div>
         </div>
+
+        {isSummarizing && (
+          <div
+            role="status"
+            aria-live="polite"
+            data-testid="summary-progress-panel"
+            className="hairline-border mt-4 rounded-[8px] bg-[#f1faee] p-3.5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="inline-flex items-center gap-2 font-medium text-[#1a2332]">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#2d8b8b]" aria-hidden="true" />
+                <span>{summaryProgressMsg ?? t('noteDetail.summarizingBtn')}</span>
+              </span>
+              <span className="tabular-nums font-medium text-[#2d8b8b]">
+                {Math.round(summaryProgressPct)}%
+                {summaryElapsedSeconds > 0
+                  ? ` · ${t('studio.elapsedSeconds', { seconds: summaryElapsedSeconds })}`
+                  : ''}
+              </span>
+            </div>
+            <progress
+              className="studio-progress mt-2 block h-2.5 w-full"
+              max={100}
+              value={Math.min(100, Math.max(4, summaryProgressPct))}
+              aria-label={summaryProgressMsg ?? t('noteDetail.summarizingBtn')}
+            />
+          </div>
+        )}
+
+        {summaryNotice && (
+          <div
+            role="status"
+            aria-live="polite"
+            data-testid="summary-fallback-notice"
+            className="mt-3 flex items-start justify-between gap-2.5 rounded-[8px] border border-[#b8732a]/30 bg-[#fdf5eb] px-4 py-2.5 text-xs text-[#8f5414]"
+          >
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#b8732a]" aria-hidden="true" />
+              <span>
+                <strong className="font-semibold">{t('studio.noticeLabel')}:</strong>{' '}
+                {summaryNotice}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSummaryNotice(null)}
+              aria-label={t('common.dismiss')}
+              className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] text-[#8f5414] hover:bg-[#b8732a]/15"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
+        {summaryError && (
+          <p role="alert" className="mt-3 text-xs font-medium text-[#c93b3b]">
+            {t('common.errorPrefix')}: {summaryError}
+          </p>
+        )}
 
         {isIngesting && (
           <div
@@ -319,6 +519,109 @@ export const NoteDetailView: React.FC<NoteDetailViewProps> = ({
           )}
         </div>
       </section>
+
+      {/* Quick Recall Content Summary Card */}
+      {note.ai_summary && (
+        <section
+          data-testid="note-summary-card"
+          className="hairline-border rounded-[8px] bg-[#ffffff] p-5 sm:p-6"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1a2332]/10 pb-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <Sparkles className="h-4 w-4 text-[#2d8b8b]" aria-hidden="true" />
+              <h2 className="font-heading text-base font-semibold text-[#1a2332]">
+                {t('noteDetail.summaryCardTitle')}
+              </h2>
+              <span className="rounded-[4px] bg-[#243247]/8 px-2 py-0.5 font-mono text-[11px] font-medium text-[#4a5b6c]">
+                {note.ai_summary.provider} · {note.ai_summary.model_used}
+              </span>
+              {note.ai_summary.fallback_used && (
+                <span className="rounded-[4px] border border-[#b8732a]/30 bg-[#fdf5eb] px-2 py-0.5 text-[11px] font-medium text-[#8f5414]">
+                  {t('noteDetail.summaryFallbackBadge')}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleCopySummary}
+                aria-label={t('noteDetail.copySummaryBtn')}
+                className="hairline-border inline-flex min-h-[28px] items-center gap-1.5 rounded-[4px] bg-[#f1faee] px-2.5 py-1 text-xs font-medium text-[#1a2332] hover:bg-[#a8dadc]/30"
+              >
+                {summaryCopyState === 'copied' ? (
+                  <Check className="h-3.5 w-3.5 text-[#2d8b8b]" aria-hidden="true" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>
+                  {summaryCopyState === 'copied'
+                    ? t('noteDetail.copied')
+                    : summaryCopyState === 'failed'
+                      ? t('noteDetail.copyFailed')
+                      : t('noteDetail.copySummaryBtn')}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSummaryCollapsed((prev) => !prev)}
+                aria-expanded={!summaryCollapsed}
+                className="hairline-border inline-flex min-h-[28px] items-center gap-1 rounded-[4px] bg-[#ffffff] px-2.5 py-1 text-xs font-medium text-[#4a5b6c] hover:bg-[#f1faee] hover:text-[#1a2332]"
+              >
+                {summaryCollapsed ? (
+                  <>
+                    <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{t('noteDetail.expandSummary')}</span>
+                  </>
+                ) : (
+                  <>
+                    <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{t('noteDetail.collapseSummary')}</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+
+          {!summaryCollapsed && (
+            <div className="mt-4 space-y-4">
+              {note.ai_summary.tldr && (
+                <div className="hairline-border rounded-[8px] bg-[#f1faee] p-3.5">
+                  <div className="text-[11px] font-semibold uppercase tracking-wide text-[#2d8b8b]">
+                    {t('noteDetail.summaryTldrLabel')}
+                  </div>
+                  <p className="mt-1 text-sm font-medium leading-relaxed text-[#1a2332]">
+                    {note.ai_summary.tldr}
+                  </p>
+                </div>
+              )}
+
+              {note.ai_summary.key_topics.length > 0 && (
+                <div>
+                  <div className="text-[11px] font-semibold text-[#4a5b6c]">
+                    {t('noteDetail.summaryTopicsLabel')}
+                  </div>
+                  <ul className="mt-1.5 flex flex-wrap gap-1.5">
+                    {note.ai_summary.key_topics.map((topic) => (
+                      <li
+                        key={topic}
+                        className="rounded-[4px] bg-[#a8dadc]/30 px-2.5 py-0.5 text-xs font-medium text-[#1a2332]"
+                      >
+                        {topic}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              <div className="border-t border-[#1a2332]/10 pt-3">
+                <MarkdownReader content={note.ai_summary.summary_markdown} />
+              </div>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Read-Only Locked Transcript Viewer */}
       <section className="hairline-border rounded-[8px] bg-[#ffffff] p-5 sm:p-6">

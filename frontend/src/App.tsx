@@ -6,6 +6,8 @@ import { AskWikiView } from '@/components/AskWikiView';
 import { HomeDashboard } from '@/components/HomeDashboard';
 import { NoteDetailView } from '@/components/NoteDetailView';
 import { OnboardingWizard } from '@/components/OnboardingWizard';
+import { PoweredOffScreen } from '@/components/PoweredOffScreen';
+import { PowerOffModal } from '@/components/PowerOffModal';
 import { SettingsView } from '@/components/SettingsView';
 import { StudioRecorder } from '@/components/StudioRecorder';
 import { TeleprompterView } from '@/components/TeleprompterView';
@@ -19,6 +21,7 @@ import type {
   HealthStatus,
   SavedNoteDetail,
   SavedNoteSummary,
+  ShutdownResponse,
   SpeakingLanguage,
   StudioDraftEdits,
   TeleprompterOpenTarget,
@@ -30,6 +33,11 @@ export const App: React.FC = () => {
   const [activeView, setActiveView] = useState<AppView>('home');
   const [sidebarOpenMobile, setSidebarOpenMobile] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [powerOffOpen, setPowerOffOpen] = useState(false);
+  const [isShuttingDown, setIsShuttingDown] = useState(false);
+  const [shutdownError, setShutdownError] = useState<string | null>(null);
+  const [isPoweredOff, setIsPoweredOff] = useState(false);
+  const [shutdownInfo, setShutdownInfo] = useState<ShutdownResponse | null>(null);
 
   const [health, setHealth] = useState<HealthStatus | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
@@ -48,36 +56,40 @@ export const App: React.FC = () => {
   const [syncBannerDismissed, setSyncBannerDismissed] = useState(false);
   const retryTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
+  const poweredOffRef = useRef(false);
 
   const refreshNotes = useCallback(async () => {
+    if (poweredOffRef.current) return;
     setIsRefreshingNotes(true);
     try {
       const list = await apiClient.listNotes();
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || poweredOffRef.current) return;
       setNotes(list);
       setSyncOffline(false);
       setSyncBannerDismissed(false);
     } catch {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || poweredOffRef.current) return;
       setSyncOffline(true);
     } finally {
-      if (mountedRef.current) setIsRefreshingNotes(false);
+      if (mountedRef.current && !poweredOffRef.current) setIsRefreshingNotes(false);
     }
   }, []);
 
   const refreshHealth = useCallback(async () => {
+    if (poweredOffRef.current) return;
     try {
       const h = await apiClient.getHealth();
-      if (mountedRef.current) setHealth(h);
+      if (mountedRef.current && !poweredOffRef.current) setHealth(h);
     } catch {
       // keep last known health status
     }
   }, []);
 
   const refreshSettings = useCallback(async () => {
+    if (poweredOffRef.current) return;
     try {
       const s = await apiClient.getSettings();
-      if (mountedRef.current) setSettings(s);
+      if (mountedRef.current && !poweredOffRef.current) setSettings(s);
     } catch {
       // keep last known settings
     }
@@ -85,6 +97,7 @@ export const App: React.FC = () => {
 
   const refreshAll = useCallback(
     async (attempt = 0) => {
+      if (poweredOffRef.current) return;
       if (retryTimerRef.current) {
         window.clearTimeout(retryTimerRef.current);
         retryTimerRef.current = null;
@@ -97,7 +110,7 @@ export const App: React.FC = () => {
         apiClient.listDrafts(),
       ]);
 
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || poweredOffRef.current) return;
 
       if (healthRes.status === 'fulfilled') {
         setHealth(healthRes.value);
@@ -158,10 +171,12 @@ export const App: React.FC = () => {
   // Re-sync saved notes & health when user refocuses tab or returns to window
   useEffect(() => {
     const handleFocus = () => {
+      if (poweredOffRef.current) return;
       void refreshNotes();
       void refreshHealth();
     };
     const handleVisibilityChange = () => {
+      if (poweredOffRef.current) return;
       if (document.visibilityState === 'visible') {
         void refreshNotes();
         void refreshHealth();
@@ -282,7 +297,54 @@ export const App: React.FC = () => {
     );
   };
 
+  const handleConfirmPowerOff = async () => {
+    // Stop all background timers and listeners immediately to prevent error flashes
+    poweredOffRef.current = true;
+    if (retryTimerRef.current) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+    setIsShuttingDown(true);
+    setShutdownError(null);
+    setSyncRetrying(false);
+    setSyncOffline(false);
+
+    try {
+      const info = await apiClient.shutdownSystem({ confirm: true });
+      if (!mountedRef.current) return;
+      setShutdownInfo(info);
+      setPowerOffOpen(false);
+      setIsPoweredOff(true);
+    } catch (err) {
+      poweredOffRef.current = false;
+      if (!mountedRef.current) return;
+      setShutdownError(err instanceof Error ? err.message : 'Shutdown failed');
+    } finally {
+      if (mountedRef.current) setIsShuttingDown(false);
+    }
+  };
+
+  const handleReconnected = () => {
+    poweredOffRef.current = false;
+    setIsPoweredOff(false);
+    setShutdownInfo(null);
+    setShutdownError(null);
+    setSyncOffline(false);
+    setSyncRetrying(false);
+    setSyncBannerDismissed(false);
+    void refreshAll(0);
+  };
+
   const unIngestedCount = notes.filter((n) => n.ingestion_status === 'not_ingested').length;
+
+  if (isPoweredOff) {
+    return (
+      <PoweredOffScreen
+        shutdownInfo={shutdownInfo}
+        onReconnected={handleReconnected}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#f1faee] text-[#1a2332]">
@@ -297,6 +359,10 @@ export const App: React.FC = () => {
         activeView={activeView}
         onNavigate={handleNavigate}
         onOpenOnboarding={() => setOnboardingOpen(true)}
+        onOpenPowerOff={() => {
+          setShutdownError(null);
+          setPowerOffOpen(true);
+        }}
         onToggleSidebar={() => setSidebarOpenMobile((o) => !o)}
         health={health}
         aiMode={settings?.ai_mode ?? 'local'}
@@ -477,6 +543,16 @@ export const App: React.FC = () => {
           setLocale(next.ui_language);
           apiClient.getHealth().then(setHealth).catch(() => {});
         }}
+      />
+
+      <PowerOffModal
+        isOpen={powerOffOpen}
+        isShuttingDown={isShuttingDown}
+        shutdownError={shutdownError}
+        onClose={() => {
+          if (!isShuttingDown) setPowerOffOpen(false);
+        }}
+        onConfirmShutdown={() => void handleConfirmPowerOff()}
       />
     </div>
   );

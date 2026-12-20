@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import logging
 import re
+import time
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from datetime import UTC, datetime
@@ -12,7 +14,6 @@ from pathlib import Path
 from typing import Any
 
 from google.adk import Context, Workflow
-from google.adk.agents import LlmAgent
 from google.adk.agents.callback_context import CallbackContext
 from google.adk.apps.app import App, ResumabilityConfig
 from google.adk.events import Event, EventActions, RequestInput
@@ -26,6 +27,7 @@ from google.adk.workflow.utils._workflow_hitl_utils import create_request_input_
 from google.genai import types
 
 from .. import config
+from ..audio.chinese import normalize_chinese_script
 from ..audio.chunker import cleanup_chunks, split_audio_into_chunks
 from ..audio.clips import delete_draft_audio
 from ..audio.stt import transcribe_audio_file
@@ -82,10 +84,10 @@ def _template_sections_text(template_id: str, custom_outline: str = "") -> str:
 def split_text_into_segments(
     text: str,
     *,
-    target_words: int = CLEANUP_TARGET_WORDS,
-    target_cjk_chars: int = CLEANUP_TARGET_CJK_CHARS,
+    target_words: int = 800,
+    target_cjk_chars: int = 1800,
 ) -> list[str]:
-    """Splits long transcripts into ~800-word (or ~1600-CJK-char) segments at paragraph/sentence boundaries."""
+    """Splits long transcripts into ~800-word (or ~1800-CJK-char) segments at paragraph/sentence boundaries."""
     cleaned = text.strip()
     if not cleaned:
         return []
@@ -490,7 +492,11 @@ def build_polishing_workflow(
         trace.append({"agent": "cleanup_agent", "event": "start", "at": _utc_now()})
         ctx.state["agent_trace"] = trace[-20:]
 
-        segments = split_text_into_segments(raw_transcript)
+        segments = split_text_into_segments(
+            raw_transcript,
+            target_words=CLEANUP_TARGET_WORDS,
+            target_cjk_chars=CLEANUP_TARGET_CJK_CHARS,
+        )
         cached_raw_len = ctx.state.get("cleaned_segments_source_len")
         cached_segments: dict[str, str] = (
             dict(ctx.state.get("cleaned_segments") or {})
@@ -653,18 +659,218 @@ def build_polishing_workflow(
         ctx.state["draft"] = draft
         ctx.route = "structure"
 
-    structure_agent = LlmAgent(
-        name="structure_agent",
-        model=_resolve_structure_llm(),
-        instruction=(
+    resolved_structure_llm = _resolve_structure_llm()
+
+    def _build_structure_prompt(lang_code: str, sections_text: str, body: str) -> str:
+        lang_label = LANGUAGE_LABELS.get(lang_code, lang_code)
+        return (
+            f"Language: {lang_label} ({lang_code}).\n"
+            "Reorganize and polish the cleaned draft below into a camera-ready presentation script following these exact sections:\n"
+            f"{sections_text}\n\n"
+            "Keep every factual point complete and authentic. Output clean Markdown headings for each section.\n\n"
+            f"Cleaned Draft:\n{body}"
+        )
+
+    def _build_map_notes_prompt(
+        lang_code: str, sections_text: str, segment_text: str, seg_idx: int, total_segs: int
+    ) -> str:
+        lang_label = LANGUAGE_LABELS.get(lang_code, lang_code)
+        return (
+            f"Language: {lang_label} ({lang_code}).\n"
+            f"You are extracting structured notes from segment {seg_idx} of {total_segs} of a long presentation draft.\n"
+            "Target template sections:\n"
+            f"{sections_text}\n\n"
+            "Extract ALL key facts, concrete examples, numbers, names, quotes, and main takeaways from this segment, "
+            "grouped under the matching target section headings. Do NOT omit details and do NOT invent facts.\n\n"
+            f"Segment {seg_idx} of {total_segs}:\n{segment_text}"
+        )
+
+    def _build_reduce_script_prompt(
+        lang_code: str, sections_text: str, combined_notes: str
+    ) -> str:
+        lang_label = LANGUAGE_LABELS.get(lang_code, lang_code)
+        return (
+            f"Language: {lang_label} ({lang_code}).\n"
+            "Synthesize the structured segment notes below into ONE cohesive, camera-ready spoken presentation script "
+            "following these exact sections:\n"
+            f"{sections_text}\n\n"
+            "Preserve every important fact, example, and number from the notes, remove redundancy across segments, "
+            "and write smooth spoken transitions with clean Markdown headings for each section.\n\n"
+            f"Combined Section Notes:\n{combined_notes}"
+        )
+
+    async def _stream_structure_llm(
+        ctx: Context,
+        prompt: str,
+        *,
+        system_instruction: str,
+        emit_tokens: bool,
+        heartbeat_payload: dict[str, Any] | None = None,
+    ) -> str:
+        llm_request = LlmRequest(
+            model=getattr(resolved_structure_llm, "model", ""),
+            contents=[types.Content(role="user", parts=[types.Part(text=prompt)])],
+            config=types.GenerateContentConfig(
+                system_instruction=system_instruction,
+                temperature=0.2,
+            ),
+        )
+        partial_chunks: list[str] = []
+        final_text = ""
+        last_hb = time.monotonic()
+        async for resp in resolved_structure_llm.generate_content_async(llm_request, stream=True):
+            chunk_text = _extract_response_text(resp)
+            if chunk_text:
+                if getattr(resp, "partial", False):
+                    partial_chunks.append(chunk_text)
+                    if emit_tokens:
+                        await _emit_progress(ctx, {"event": "token", "text": chunk_text})
+                else:
+                    final_text = chunk_text
+                    if emit_tokens and not partial_chunks:
+                        await _emit_progress(ctx, {"event": "token", "text": chunk_text})
+            if not emit_tokens and heartbeat_payload is not None and (time.monotonic() - last_hb) >= 2.0:
+                await _emit_progress(ctx, dict(heartbeat_payload))
+                last_hb = time.monotonic()
+        return (final_text or "".join(partial_chunks)).strip()
+
+    @node
+    async def structure_agent(ctx: Context, node_input: Any) -> dict[str, Any]:
+        """Streams Stage 2 structuring directly (short drafts) or via checkpointed Map-Reduce (long drafts)."""
+        draft = dict(ctx.state.get("draft") or {})
+        _active_draft_id[0] = str(draft.get("draft_id") or "")
+
+        trace = list(ctx.state.get("agent_trace") or [])
+        trace.append({"agent": "structure_agent", "event": "start", "at": _utc_now()})
+        ctx.state["agent_trace"] = trace[-20:]
+
+        lang = str(ctx.state.get("speaking_language") or "en")
+        cleaned = str(ctx.state.get("stage1_cleaned_draft") or "")
+        template_id = str(ctx.state.get("template_id") or "default_hook_middle_end")
+        custom_outline = str(ctx.state.get("custom_outline") or "")
+        sections = _template_sections_text(template_id, custom_outline)
+
+        system_instruction = (
             "You are a presentation script coach. Reorganize drafts into clear spoken presentation scripts "
             "following the requested section outline without dropping factual details."
-        ),
-        output_key="stage2_structured_script",
-        before_agent_callback=_before_polishing_agent,
-        after_agent_callback=_after_polishing_agent,
-        before_model_callback=_structure_before_model,
-    )
+        )
+        segments = split_text_into_segments(cleaned, target_words=650, target_cjk_chars=1600)
+
+        if len(segments) <= 1:
+            await _emit_progress(
+                ctx,
+                {
+                    "stage": "structuring",
+                    "pct": 30,
+                    "message": "Structuring presentation script with AI...",
+                },
+            )
+            prompt = _build_structure_prompt(lang, sections, cleaned)
+            structured_output = await _stream_structure_llm(
+                ctx,
+                prompt,
+                system_instruction=system_instruction,
+                emit_tokens=True,
+            )
+        else:
+            cache_key = hashlib.sha256(
+                f"{lang}|{template_id}|{custom_outline}|{cleaned}".encode()
+            ).hexdigest()[:20]
+            raw_cached = ctx.state.get("structured_chunk_notes")
+            cached_notes: dict[str, str] = (
+                dict(raw_cached)
+                if ctx.state.get("structured_chunk_key") == cache_key and isinstance(raw_cached, dict)
+                else {}
+            )
+            total_segs = len(segments)
+            mapped_parts: list[str] = []
+
+            for idx, segment_text in enumerate(segments):
+                seg_key = str(idx)
+                pct = 28 + int((idx / max(1, total_segs)) * 44)
+                existing_note = cached_notes.get(seg_key)
+                if isinstance(existing_note, str) and existing_note.strip():
+                    mapped_parts.append(f"### Segment {idx + 1} Notes\n{existing_note.strip()}")
+                    await _emit_progress(
+                        ctx,
+                        {
+                            "stage": "structuring",
+                            "pct": pct,
+                            "segment_index": idx + 1,
+                            "segment_total": total_segs,
+                            "cached": True,
+                            "message": f"Reusing mapped notes for segment {idx + 1} of {total_segs}...",
+                        },
+                    )
+                    continue
+
+                hb_payload = {
+                    "stage": "structuring",
+                    "pct": pct,
+                    "segment_index": idx + 1,
+                    "segment_total": total_segs,
+                    "message": f"Mapping segment {idx + 1} of {total_segs} to template...",
+                }
+                await _emit_progress(ctx, dict(hb_payload))
+                map_prompt = _build_map_notes_prompt(lang, sections, segment_text, idx + 1, total_segs)
+                note_output = await _stream_structure_llm(
+                    ctx,
+                    map_prompt,
+                    system_instruction=(
+                        "You are an analytical script editor extracting complete section-mapped notes "
+                        "without losing facts, examples, or numbers."
+                    ),
+                    emit_tokens=False,
+                    heartbeat_payload=hb_payload,
+                )
+                if not note_output:
+                    raise RuntimeError(
+                        "AI structuring model returned empty notes during segment mapping. "
+                        "Check your Local LLM or Gemini API settings."
+                    )
+                cached_notes[seg_key] = note_output
+                mapped_parts.append(f"### Segment {idx + 1} Notes\n{note_output}")
+                ctx.state["structured_chunk_notes"] = dict(cached_notes)
+                ctx.state["structured_chunk_key"] = cache_key
+                await _checkpoint(
+                    ctx,
+                    {
+                        "structured_chunk_notes": dict(cached_notes),
+                        "structured_chunk_key": cache_key,
+                    },
+                )
+
+            await _emit_progress(
+                ctx,
+                {
+                    "stage": "structuring",
+                    "pct": 76,
+                    "message": "Synthesizing final presentation script...",
+                },
+            )
+            reduce_prompt = _build_reduce_script_prompt(
+                lang, sections, "\n\n".join(mapped_parts)
+            )
+            structured_output = await _stream_structure_llm(
+                ctx,
+                reduce_prompt,
+                system_instruction=system_instruction,
+                emit_tokens=True,
+            )
+
+        if lang in ("zh-Hant", "zh-Hans") and structured_output:
+            structured_output = normalize_chinese_script(structured_output, lang)
+
+        if not structured_output:
+            raise RuntimeError(
+                "AI structuring model returned an empty script. Check your Local LLM or Gemini API settings."
+            )
+
+        ctx.state["stage2_structured_script"] = structured_output
+        trace = list(ctx.state.get("agent_trace") or [])
+        trace.append({"agent": "structure_agent", "event": "complete", "at": _utc_now()})
+        ctx.state["agent_trace"] = trace[-20:]
+        return {"structured_script": structured_output}
 
     @node(rerun_on_resume=True)
     async def stage2_review_gate(ctx: Context, node_input: Any) -> AsyncGenerator[RequestInput, None]:
@@ -829,7 +1035,16 @@ class PolishingWorkflowService:
             cache_file = cache_dir / "workflow_checkpoint.json"
             tmp_file = cache_dir / "workflow_checkpoint.json.tmp"
             serializable = {
-                k: v for k, v in pending.items() if k in {"chunk_transcripts", "cleaned_segments", "cleaned_segments_source_len"}
+                k: v
+                for k, v in pending.items()
+                if k
+                in {
+                    "chunk_transcripts",
+                    "cleaned_segments",
+                    "cleaned_segments_source_len",
+                    "structured_chunk_notes",
+                    "structured_chunk_key",
+                }
             }
             if serializable:
                 tmp_file.write_text(json.dumps(serializable, ensure_ascii=False), encoding="utf-8")
@@ -1157,6 +1372,25 @@ class PolishingWorkflowService:
                     "message": "Structuring presentation script with AI...",
                 }
             )
+        # Merge any crash-durable Stage 2 sidecar checkpoint into sessions.db before Runner resumes.
+        cache_file = config.get_temp_audio_dir() / draft_id / "workflow_checkpoint.json"
+        if cache_file.is_file():
+            try:
+                import json
+
+                sidecar = json.loads(cache_file.read_text(encoding="utf-8"))
+                if isinstance(sidecar, dict):
+                    merge_delta: dict[str, Any] = {}
+                    sc_notes = sidecar.get("structured_chunk_notes")
+                    sc_key = sidecar.get("structured_chunk_key")
+                    if isinstance(sc_notes, dict) and sc_notes and isinstance(sc_key, str) and sc_key:
+                        if state.get("structured_chunk_key") != sc_key or not state.get("structured_chunk_notes"):
+                            merge_delta["structured_chunk_notes"] = sc_notes
+                            merge_delta["structured_chunk_key"] = sc_key
+                    if merge_delta:
+                        await self._set_session_state(draft_id, merge_delta)
+            except Exception:
+                pass
         # Lazy model resolution: only resolve structuring model during Stage 2 structure.
         runner = self._build_runner(
             resolve_cleanup_model=False,

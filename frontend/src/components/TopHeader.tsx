@@ -5,6 +5,7 @@ import {
   Menu,
   Mic,
   MonitorPlay,
+  Power,
   Settings,
   Sparkles,
   Wand2,
@@ -16,6 +17,7 @@ interface TopHeaderProps {
   activeView: AppView;
   onNavigate: (view: AppView) => void;
   onOpenOnboarding: () => void;
+  onOpenPowerOff: () => void;
   onToggleSidebar: () => void;
   health: HealthStatus | null;
   aiMode: AIMode;
@@ -26,6 +28,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
   activeView,
   onNavigate,
   onOpenOnboarding,
+  onOpenPowerOff,
   onToggleSidebar,
   health,
   aiMode,
@@ -238,6 +241,19 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
           }`}
         >
           <Settings className="h-4 w-4" aria-hidden="true" />
+        </button>
+
+        <span className="mx-0.5 h-5 w-px bg-white/15" aria-hidden="true" />
+
+        <button
+          type="button"
+          data-testid="top-power-off-btn"
+          onClick={onOpenPowerOff}
+          aria-label={t('powerOff.buttonLabel')}
+          title={t('powerOff.buttonLabel')}
+          className="inline-flex h-8 w-8 items-center justify-center rounded-[4px] text-[#f1faee]/80 transition-colors hover:bg-[#b84a39]/20 hover:text-[#ffb4a2] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#ffb4a2]"
+        >
+          <Power className="h-4 w-4" aria-hidden="true" />
         </button>
       </div>
     </header>

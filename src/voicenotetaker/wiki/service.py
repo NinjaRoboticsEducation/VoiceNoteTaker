@@ -21,6 +21,7 @@ import yaml
 from .. import config
 from ..audio.clips import delete_draft_audio
 from ..models.router import HybridModelRouter
+from .summaries import compute_content_sha256, delete_note_summary, load_note_summary
 
 logger = logging.getLogger("voicenotetaker.wiki")
 
@@ -329,6 +330,10 @@ class PersonalWikiService:
             transcript = _extract_final_transcript(body)
             word_count = len(transcript.split()) if lang == "en" else len(transcript.replace(" ", ""))
             locked = (path.stat().st_mode & 0o222) == 0
+            sidecar = load_note_summary(
+                note_id,
+                expected_sha256=compute_content_sha256(transcript),
+            )
 
             summary_dict = NoteSummary(
                 id=note_id,
@@ -342,6 +347,8 @@ class PersonalWikiService:
                 locked=locked,
                 word_count=word_count,
             ).to_dict()
+            summary_dict["has_summary"] = sidecar is not None
+            summary_dict["ai_tldr"] = str(sidecar.get("tldr") or "") if sidecar else ""
             ranked_items.append((_parse_iso_sort_key(date_str), path.name, summary_dict))
 
         ranked_items.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
@@ -365,9 +372,14 @@ class PersonalWikiService:
         lang = str(meta.get("language") or "en")
         word_count = len(transcript.split()) if lang == "en" else len(transcript.replace(" ", ""))
         locked = (path.stat().st_mode & 0o222) == 0
+        resolved_note_id = str(meta.get("id") or safe_id)
+        ai_summary = load_note_summary(
+            resolved_note_id,
+            expected_sha256=compute_content_sha256(transcript),
+        )
 
         return {
-            "id": str(meta.get("id") or safe_id),
+            "id": resolved_note_id,
             "title": str(meta.get("title") or safe_id),
             "date": str(meta.get("date") or ""),
             "language": lang,
@@ -381,6 +393,7 @@ class PersonalWikiService:
             "final_transcript": transcript,
             "source_id": rec.get("id") if rec else None,
             "wiki_reference_path": ref_rel if ref_exists else None,
+            "ai_summary": ai_summary,
         }
 
     async def ingest_note(
@@ -549,6 +562,10 @@ class PersonalWikiService:
             if catalog_file.is_file():
                 catalog_file.unlink()
                 cleaned.append(f"raw/_catalog/{source_id}.yaml")
+
+        # Remove quick-recall summary sidecar if present
+        if delete_note_summary(safe_id):
+            cleaned.append(f"note_summaries/{safe_id}.json")
 
         # Rebuild catalog index and wiki directory indexes so run_maintenance() stays clean
         lw["sources"].rebuild_catalog_index(cfg)

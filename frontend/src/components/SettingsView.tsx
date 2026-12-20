@@ -1,9 +1,12 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
+  Copy,
   Cpu,
   Globe,
   KeyRound,
+  PlugZap,
   RefreshCw,
   Save,
   ShieldCheck,
@@ -38,6 +41,45 @@ const TASK_KEYS: { key: TaskRouteKey; labelKey: string }[] = [
   { key: 'ask_wiki', labelKey: 'settings.taskAskWiki' },
   { key: 'teleprompter', labelKey: 'settings.taskTeleprompter' },
 ];
+
+type McpToolTab = 'antigravity' | 'codex' | 'claude';
+
+const MCP_SNIPPETS: Record<McpToolTab, { label: string; configPath: string; code: string }> = {
+  antigravity: {
+    label: 'Google Antigravity',
+    configPath: '~/.gemini/antigravity/mcp_config.json',
+    code: `{
+  "mcpServers": {
+    "voicenotetaker": {
+      "command": "/Volumes/NINJA_EXT/PersonalApplications/ADKApplications/VoiceNoteTaker/.venv/bin/python",
+      "args": ["-B", "-m", "voicenotetaker.mcp_server"]
+    }
+  }
+}`,
+  },
+  codex: {
+    label: 'OpenAI Codex',
+    configPath: '.codex/config.toml',
+    code: `[mcp_servers.voicenotetaker]
+command = "VoiceNoteTaker/.venv/bin/python"
+args = ["-B", "-m", "voicenotetaker.mcp_server"]`,
+  },
+  claude: {
+    label: 'Claude Code',
+    configPath: '.mcp.json',
+    code: `{
+  "mcpServers": {
+    "voicenotetaker": {
+      "command": "VoiceNoteTaker/.venv/bin/python",
+      "args": ["-B", "-m", "voicenotetaker.mcp_server"]
+    }
+  }
+}`,
+  },
+};
+
+const MCP_PRINT_CONFIG_CMD =
+  'VoiceNoteTaker/.venv/bin/python -B -m voicenotetaker.mcp_server --print-config';
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
@@ -75,6 +117,31 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [maintenanceReport, setMaintenanceReport] = useState<WikiMaintenanceReport | null>(null);
   const [isRunningMaintenance, setIsRunningMaintenance] = useState(false);
   const [maintenanceError, setMaintenanceError] = useState<string | null>(null);
+  const [activeMcpTab, setActiveMcpTab] = useState<McpToolTab>('antigravity');
+  const [mcpCopyState, setMcpCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const [mcpCmdCopyState, setMcpCmdCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const mcpCopyTimerRef = useRef<number | null>(null);
+  const mcpCmdCopyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (mcpCopyTimerRef.current) window.clearTimeout(mcpCopyTimerRef.current);
+      if (mcpCmdCopyTimerRef.current) window.clearTimeout(mcpCmdCopyTimerRef.current);
+    };
+  }, []);
+
+  const handleCopyMcpSnippet = async (text: string, target: 'snippet' | 'cmd') => {
+    const timerRef = target === 'snippet' ? mcpCopyTimerRef : mcpCmdCopyTimerRef;
+    const setState = target === 'snippet' ? setMcpCopyState : setMcpCmdCopyState;
+    if (timerRef.current) window.clearTimeout(timerRef.current);
+    try {
+      await navigator.clipboard.writeText(text);
+      setState('copied');
+    } catch {
+      setState('failed');
+    }
+    timerRef.current = window.setTimeout(() => setState('idle'), 2000);
+  };
 
   useEffect(() => {
     if (settings) {
@@ -705,6 +772,119 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             )}
           </div>
         )}
+      </section>
+
+      {/* 4. AI Coding Tool Bridge (MCP) */}
+      <section
+        data-testid="mcp-bridge-card"
+        className="hairline-border space-y-4 rounded-[8px] bg-[#ffffff] p-5"
+      >
+        <div className="flex items-start gap-2.5">
+          <PlugZap className="mt-0.5 h-4 w-4 shrink-0 text-[#2d8b8b]" aria-hidden="true" />
+          <div>
+            <h2 className="font-heading text-base font-semibold text-[#1a2332]">
+              {t('settings.mcpBridgeTitle')}
+            </h2>
+            <p className="mt-1 text-xs text-[#4a5b6c]">{t('settings.mcpBridgeDesc')}</p>
+          </div>
+        </div>
+
+        <div
+          role="tablist"
+          aria-label={t('settings.mcpBridgeTitle')}
+          className="flex flex-wrap gap-2"
+        >
+          {(['antigravity', 'codex', 'claude'] as McpToolTab[]).map((tab) => {
+            const isSelected = activeMcpTab === tab;
+            return (
+              <button
+                key={tab}
+                type="button"
+                role="tab"
+                id={`mcp-tab-${tab}`}
+                aria-selected={isSelected}
+                aria-controls={`mcp-panel-${tab}`}
+                onClick={() => {
+                  setActiveMcpTab(tab);
+                  setMcpCopyState('idle');
+                }}
+                className={`rounded-[4px] px-3 py-1.5 text-xs font-medium transition-colors ${
+                  isSelected
+                    ? 'bg-[#2d8b8b] text-white'
+                    : 'hairline-border bg-[#f1faee] text-[#1a2332] hover:bg-[#a8dadc]/30'
+                }`}
+              >
+                {MCP_SNIPPETS[tab].label}
+              </button>
+            );
+          })}
+        </div>
+
+        {(() => {
+          const activeSnippet = MCP_SNIPPETS[activeMcpTab];
+          return (
+            <div
+              role="tabpanel"
+              id={`mcp-panel-${activeMcpTab}`}
+              aria-labelledby={`mcp-tab-${activeMcpTab}`}
+              className="hairline-border overflow-hidden rounded-[8px] bg-[#1a2332] text-[#f1faee]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 px-4 py-2.5">
+                <div className="flex items-center gap-2 text-xs">
+                  <span className="font-medium text-white">{activeSnippet.label}</span>
+                  <code className="rounded-[3px] bg-white/10 px-1.5 py-0.5 font-mono text-[11px] text-[#a8dadc]">
+                    {activeSnippet.configPath}
+                  </code>
+                </div>
+                <button
+                  type="button"
+                  data-testid={`mcp-copy-${activeMcpTab}-btn`}
+                  onClick={() => void handleCopyMcpSnippet(activeSnippet.code, 'snippet')}
+                  className="inline-flex items-center gap-1 rounded-[4px] border border-white/15 bg-[#243247] px-2.5 py-1 text-[11px] font-medium text-[#f1faee] hover:bg-[#2d8b8b] hover:text-white"
+                >
+                  {mcpCopyState === 'copied' ? (
+                    <Check className="h-3 w-3 text-[#a8dadc]" aria-hidden="true" />
+                  ) : (
+                    <Copy className="h-3 w-3" aria-hidden="true" />
+                  )}
+                  <span>
+                    {mcpCopyState === 'copied'
+                      ? t('noteDetail.copied')
+                      : mcpCopyState === 'failed'
+                        ? t('noteDetail.copyFailed')
+                        : t('settings.mcpCopyBtn')}
+                  </span>
+                </button>
+              </div>
+              <pre className="overflow-x-auto p-4 font-mono text-xs leading-relaxed text-[#f1faee]">
+                {activeSnippet.code}
+              </pre>
+            </div>
+          );
+        })()}
+
+        <div className="hairline-border flex flex-wrap items-center justify-between gap-2 rounded-[4px] bg-[#f1faee] px-3 py-2 text-xs">
+          <div className="min-w-0">
+            <span className="font-medium text-[#1a2332]">{t('settings.mcpCliHelperLabel')}: </span>
+            <code className="break-all font-mono text-[11px] text-[#4a5b6c]">
+              {MCP_PRINT_CONFIG_CMD}
+            </code>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleCopyMcpSnippet(MCP_PRINT_CONFIG_CMD, 'cmd')}
+            className="hairline-border inline-flex shrink-0 items-center gap-1 rounded-[4px] bg-[#ffffff] px-2 py-1 text-[11px] font-medium text-[#1a2332] hover:bg-[#a8dadc]/30"
+          >
+            {mcpCmdCopyState === 'copied' ? (
+              <Check className="h-3 w-3 text-[#2d8b8b]" aria-hidden="true" />
+            ) : (
+              <Copy className="h-3 w-3" aria-hidden="true" />
+            )}
+            <span>
+              {mcpCmdCopyState === 'copied' ? t('noteDetail.copied') : t('settings.mcpCopyBtn')}
+            </span>
+          </button>
+        </div>
       </section>
     </div>
   );

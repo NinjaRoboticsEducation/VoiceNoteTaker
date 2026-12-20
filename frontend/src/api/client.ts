@@ -9,10 +9,13 @@ import type {
   IngestionStatus,
   IngestNoteResult,
   ModelDownloadStatus,
+  NoteSummaryResult,
   ProviderOverride,
   SavedNoteDetail,
   SavedNoteSummary,
+  ShutdownResponse,
   SpeakingLanguage,
+  SystemServicesStatus,
   TeleprompterPrepareResponse,
   TemplateDefinition,
   TemplateId,
@@ -411,6 +414,16 @@ export const apiClient = {
     return consumeSse(`/notes/${encodeURIComponent(noteId)}/ingest/stream`, {}, handlers);
   },
 
+  generateNoteSummary(noteId: string): Promise<NoteSummaryResult> {
+    return requestJson<NoteSummaryResult>(`/notes/${encodeURIComponent(noteId)}/summary`, {
+      method: 'POST',
+    });
+  },
+
+  generateNoteSummaryStream(noteId: string, handlers: SseEventHandlers): Promise<void> {
+    return consumeSse(`/notes/${encodeURIComponent(noteId)}/summary/stream`, {}, handlers);
+  },
+
   deleteNote(noteId: string): Promise<DeleteNoteResult> {
     return requestJson<DeleteNoteResult>(`/notes/${encodeURIComponent(noteId)}`, {
       method: 'DELETE',
@@ -484,6 +497,18 @@ export const apiClient = {
   getTeleprompterWsUrl(): string {
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     return `${proto}//${window.location.host}/ws/teleprompter`;
+  },
+
+  // 7. System Services & Safe Power Off
+  getSystemServices(): Promise<SystemServicesStatus> {
+    return requestJson<SystemServicesStatus>('/system/services');
+  },
+
+  shutdownSystem(payload: { confirm: true } = { confirm: true }): Promise<ShutdownResponse> {
+    return requestJson<ShutdownResponse>('/system/shutdown', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
 };
 

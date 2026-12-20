@@ -20,6 +20,7 @@
   - [macOS (Intel & Apple Silicon)](#macos-intel--apple-silicon)
   - [Windows PC](#windows-pc)
   - [Stopping VoiceNoteTaker Safely](#stopping-voicenotetaker-safely)
+  - [Power Off Button in the Top Menu](#power-off-button-in-the-top-menu)
 - [4. Running Standalone vs. Side-by-Side with EchoLearning](#4-running-standalone-vs-side-by-side-with-echolearning)
   - [Smart Startup & Port Detection](#smart-startup--port-detection)
   - [Model Folder Isolation (`use_shared_echolearning_models`)](#model-folder-isolation-use_shared_echolearning_models)
@@ -35,10 +36,14 @@
 - [7. Long Recordings, Chunking, Caching & Reliable Sync](#7-long-recordings-chunking-caching--reliable-sync)
   - [Silence-Aware Chunking & Durable Checkpointing](#silence-aware-chunking--durable-checkpointing)
   - [Activity-Based Timeouts (No More 600s Cutoffs)](#activity-based-timeouts-no-more-600s-cutoffs)
+  - [Local Mode Long-Script Structuring (Chunked Map-Reduce)](#local-mode-long-script-structuring-chunked-map-reduce)
   - [Resilient Recent Saved Notes Sync](#resilient-recent-saved-notes-sync)
 - [8. 4-Language UI & Speaking Language Guide](#8-4-language-ui--speaking-language-guide)
-- [9. Personal Notes Wiki: Save, Manual Ingest, Delete & Maintenance](#9-personal-notes-wiki-save-manual-ingest-delete--maintenance)
-- [10. Connecting Obsidian & AI Coding Tools](#10-connecting-obsidian--ai-coding-tools)
+- [9. Personal Notes Wiki: Save, Summary, Manual Ingest, Delete & Maintenance](#9-personal-notes-wiki-save-summary-manual-ingest-delete--maintenance)
+- [10. Connecting Obsidian & AI Coding Tools (MCP Bridge)](#10-connecting-obsidian--ai-coding-tools-mcp-bridge)
+  - [Available Read-Only MCP Tools & Resources](#available-read-only-mcp-tools--resources)
+  - [Step-by-Step Setup: Antigravity, Codex & Claude Code](#step-by-step-setup-antigravity-codex--claude-code)
+  - [Security & Offline Guarantees](#security--offline-guarantees)
 - [11. Optional LAN Remote Access & Troubleshooting](#11-optional-lan-remote-access--troubleshooting)
 
 ---
@@ -168,6 +173,18 @@ To launch VoiceNoteTaker on Windows:
 - **Windows PC:** Press `Ctrl+C` in PowerShell, or run `.\stop.ps1`.
 
 `stop.sh` and `stop.ps1` stop **only** the child processes started by VoiceNoteTaker (tracked in `.pids/`), escalating cleanly from `SIGTERM` to `SIGKILL` only if a process refuses to exit. Shared servers on `:8080` or `:8081` owned by another app are left untouched.
+
+### Power Off Button in the Top Menu
+
+You don't need to open a terminal just to free RAM after finishing your recording session. Click the **Power Off** icon button on the far right of the top navigation bar (next to the **Settings** gear):
+
+1. **Confirmation Popup:** Shows a live list of **owned VoiceNoteTaker services** that will be stopped (the web app plus any `llama-server` / `whisper-server` started by VoiceNoteTaker). If a download or teleprompter session is active, you'll see a gentle amber warning first.
+2. **EchoLearning Safety:** If you are reusing a shared server started by another app (such as **EchoLearning** on `:8080` or `:8081`), it is shown in a calm teal notice as **left running (shared)** and is never stopped.
+3. **Clean Shutdown & Powered-Off Screen:** Confirming **Power Off All Services** shuts down every VoiceNoteTaker-owned process cleanly, pauses background health checks so no scary error flashes appear, and displays a calm **Powered Off** screen.
+4. **Restart Anytime:** When you're ready to record again, run `./start.sh` (or `.\start.ps1` on Windows) and click **Reconnect**.
+
+> [!TIP]
+> **Powered Off Doesn't Cut Off Your Notes:** Your saved notes and Personal Notes Wiki stay 100% readable by **Google Antigravity**, **OpenAI Codex**, and **Claude Code** via the [VoiceNoteTaker MCP Bridge](#10-connecting-obsidian--ai-coding-tools-mcp-bridge) even while the web app and local AI servers are turned off.
 
 ---
 
@@ -313,7 +330,15 @@ Long or multi-clip recordings no longer restart from scratch if something interr
 
 Previously, a rigid `600s` total wall-clock timer cut off long local CPU jobs even when `whisper-server` or `llama-server` was steadily making progress. Now:
 - **Local Whisper per-chunk timeout:** Raised from `180s` to `300s`.
-- **Streaming workflow timeout:** Uses an **activity-based idle timeout (`180s` with zero tokens/progress)** plus a generous **`3600s` safety ceiling**. As long as chunks complete or tokens stream in, long recordings finish cleanly.
+- **Streaming workflow timeout:** Uses an **activity-based idle timeout (`600s` with zero tokens/progress by default, configurable via `VOICENOTE_STREAM_IDLE_TIMEOUT_SEC`)** plus a generous **`3600s` safety ceiling** and a **`900s` local LLM read timeout**. As long as chunks complete or tokens stream in, long recordings finish cleanly.
+
+### Local Mode Long-Script Structuring (Chunked Map-Reduce)
+
+Long multi-clip recordings used to ask the local LLM to structure the entire script in one single non-streaming call — which could sit quiet for over `180s` on CPU and trip the idle timeout. Now Stage 2 **Structure** automatically adapts to script length:
+- **Short / medium scripts:** Stream live tokens directly into the editor as the AI writes.
+- **Long scripts:** Switch to **two-pass chunked Map-Reduce** (~650 words or ~1,600 CJK characters per segment):
+  1. **Pass 1 (Map + Checkpoint):** Extracts key facts, examples, numbers, and takeaways from each segment into your chosen template sections, sending live progress heartbeats every ~2 seconds and checkpointing each finished segment to `data/sessions.db` so retries pick up where they left off.
+  2. **Pass 2 (Reduce + Stream):** Synthesizes the combined section notes into one cohesive presentation script, streaming live tokens to the editor (with automatic OpenCC Traditional/Simplified script normalization for Chinese notes).
 
 ### Resilient Recent Saved Notes Sync
 
@@ -334,28 +359,101 @@ VoiceNoteTaker keeps your **interface language** and **speaking language** compl
 
 ---
 
-## 9. Personal Notes Wiki: Save, Manual Ingest, Delete & Maintenance
+## 9. Personal Notes Wiki: Save, Summary, Manual Ingest, Delete & Maintenance
 
 Your finished scripts live inside `VoiceNoteTaker/data/notes_wiki/`, structured cleanly with `WikiTemplate`:
 
 - **Reusable Script Templates (`Manage Templates`):** In **Studio → Stage 2**, click **Manage Templates** to open the built-in template manager. You can create new reusable templates, customize built-in templates, delete custom entries, or reset built-in templates back to their defaults — all persisted safely in `data/templates.json`. When using **Custom Outline**, follow the inline format guide (`One section per line: - Section Name: optional guidance`) or click **Insert Example** to populate a ready-to-edit outline.
 - **Finalize & Save (Raw Only):** Clicking **Finalize & Save Note** writes a locked (`0444` read-only) Markdown file to `data/notes_wiki/raw/notes/<id>.md` with YAML metadata (`title`, `date`, `language`, `template_used`, `tags`, `summary`, `ingestion_status: not_ingested`) and deletes temporary audio clips.
-- **XSS-Safe Markdown Reader (`Formatted / Raw`):** Both **Note Detail** and **Ask Wiki** (including the Source Preview drawer) render notes through a zero-dependency, XSS-safe React Markdown reader supporting headings, fenced code blocks, blockquotes, lists, bold/italic/inline code, and clickable `[Title, YYYY-MM-DD]` citation pills. Toggle freely between **Formatted** and **Raw** views — **Copy Script** and **Copy Output** always copy the untouched raw Markdown.
-- **Live Streaming Wiki Ingestion:** Open any saved note and click **Ingest into Wiki**. A live progress bar powered by Server-Sent Events (`POST /api/notes/{id}/ingest/stream`) tracks each step (**Registering → Normalizing → Synthesizing → Applying → Complete**) with elapsed seconds and automatic fallback notices. Its badge updates from **Not Yet Ingested** to **Ingested**.
-- **Delete Saved Note (Synced Cleanup):** Hover any note in the left **Archive Sidebar** and click the trash-can button. An inline two-step **Confirm / Cancel** prompt (no browser popup) calls `DELETE /api/notes/{id}`, removes the locked raw note, deletes its synced `wiki/references/`, derived, and catalog files, and rebuilds the wiki indexes cleanly.
+- **Quick-Recall Content Summary:** Open any saved note and click **Generate Summary** (or **Regenerate Summary**) to get a concise **TL;DR**, **Key Topics** pill chips, and **Key Takeaways** rendered with the XSS-safe Markdown Reader — complete with a live progress bar, elapsed seconds, and automatic **Cloud → Local fallback** if Gemini hits a quota limit (`429`) or temporary outage (`503`). Summaries are saved in a separate sidecar cache (`data/note_summaries/<note_id>.json`) so your original `0444` read-only note file stays 100% untouched. Deleting a note automatically removes its cached summary too.
+- **XSS-Safe Markdown Reader (`Formatted / Raw`):** Both **Note Detail** and **Ask Wiki** (including the Source Preview drawer) render notes through a zero-dependency, XSS-safe React Markdown reader supporting headings, fenced code blocks, blockquotes, lists, bold/italic/inline code, and clickable `[Title, YYYY-MM-DD]` citation pills. Toggle freely between **Formatted** and **Raw** views — **Copy Script**, **Copy Summary**, and **Copy Output** always copy the untouched raw Markdown.
+- **Live Streaming Wiki Ingestion:** Open any saved note and click **Ingest into Wiki**. A live progress bar powered by Server-Sent Events (*SSE* — a lightweight one-way live update stream from the backend to your browser) via `POST /api/notes/{id}/ingest/stream` tracks each step (**Registering → Normalizing → Synthesizing → Applying → Complete**) with elapsed seconds and automatic fallback notices. Its badge updates from **Not Yet Ingested** to **Ingested**.
+- **Delete Saved Note (Synced Cleanup):** Hover any note in the left **Archive Sidebar** and click the trash-can button. An inline two-step **Confirm / Cancel** prompt (no browser popup) calls `DELETE /api/notes/{id}`, removes the locked raw note, deletes its synced `wiki/references/`, derived, catalog, and `data/note_summaries/` files, and rebuilds the wiki indexes cleanly.
 - **Manual "Run Wiki Maintenance":** In **Settings**, click **Run Wiki Maintenance** to run health, index, and link checks across your personal wiki and view a plain-English report.
 - **Ask Wiki & Remix (Live Progress):** Search across your notes and generate new scripts while watching a live streaming progress bar (`POST /api/wiki/ask/stream`) through **Searching → Context → Thinking → Verifying → Complete**, complete with heartbeat elapsed updates while the AI thinks. Click any inline `[Title, YYYY-MM-DD]` citation pill to preview the original source note.
 
 ---
 
-## 10. Connecting Obsidian & AI Coding Tools
+## 10. Connecting Obsidian & AI Coding Tools (MCP Bridge)
 
-Because `data/notes_wiki/` is plain Markdown, you can open it directly in **Obsidian** or point AI coding tools at it:
+Because `data/notes_wiki/` is plain Markdown, you can open it directly in **Obsidian** or connect your AI coding tools using **MCP** (*Model Context Protocol* — the open standard that lets AI assistants call local tools safely over a private `stdin`/`stdout` pipe).
 
 | Target | Path | Purpose |
 | :--- | :--- | :--- |
-| **Your Personal Notes Wiki** | `VoiceNoteTaker/data/notes_wiki/` | Open as an Obsidian vault or read with Antigravity / Codex / Claude Code. |
+| **Your Personal Notes Wiki** | `VoiceNoteTaker/data/notes_wiki/` | Open as an Obsidian vault or query via the **`voicenotetaker`** MCP server. |
 | **VoiceNoteTaker Developer Wiki** | `ADKWiki_Librarian/wikis/VoiceNoteTaker_wiki/` | Registered in `ADKWiki_Librarian` as `voicenotetaker_adk` for cross-tool developer queries (`wiki_query`). |
+
+```mermaid
+flowchart LR
+    AI["AI Coding Tools\n(Antigravity / Codex / Claude Code)"] -->|"Stdio JSON-RPC 2.0\n(Zero open ports)"| MCP["voicenotetaker MCP Server\n(Read-Only, Works Powered Off)"]
+    MCP --> Notes["data/notes_wiki/raw/notes/*.md\n(Locked 0444 notes)"]
+    MCP --> Summaries["data/note_summaries/*.json\n(Cached TL;DR & Topics)"]
+    MCP --> Wiki["data/notes_wiki/wiki/**/*.md\n(Ingested knowledge base)"]
+```
+
+### Available Read-Only MCP Tools & Resources
+
+The `voicenotetaker` MCP server exposes **6 read-only tools** and **3 read-only resources**:
+
+| Tool / Resource | What It Does |
+| :--- | :--- |
+| `voicenotetaker_list_notes` | Browse or filter saved voice notes by keyword, language, tag, or ingestion status (includes cached `tldr` & `key_topics`). |
+| `voicenotetaker_get_note` | Read the full structured script, metadata, and cached Quick-Recall Summary for one saved note. |
+| `voicenotetaker_search_wiki` | Search across your ingested `notes_wiki` and saved notes with citations and an `un_ingested_count` hint. |
+| `voicenotetaker_list_wiki_pages` | List ingested Markdown pages inside `data/notes_wiki/wiki/` by category. |
+| `voicenotetaker_read_wiki_page` | Read one synthesized wiki page with frontmatter and cited source note IDs. |
+| `voicenotetaker_wiki_status` | Check vault health, note counts, ingested vs. un-ingested totals, and top tags. |
+| `voicenotetaker://wiki/status` | Resource URI returning vault overview and health JSON. |
+| `voicenotetaker://notes/{note_id}` | Resource URI returning the Markdown content of a saved note. |
+| `voicenotetaker://wiki/pages/{relative_path}` | Resource URI returning the Markdown content of an ingested wiki page. |
+
+### Step-by-Step Setup: Antigravity, Codex & Claude Code
+
+You can print ready-to-paste config snippets anytime using the CLI helper (or copy them from **Settings → AI Coding Tool Bridge (MCP)** inside VoiceNoteTaker):
+
+```bash
+VoiceNoteTaker/.venv/bin/python -B -m voicenotetaker.mcp_server --print-config
+```
+
+1. **Google Antigravity** (`~/.gemini/antigravity/mcp_config.json` — add manually; workspace tools never edit your home folder automatically):
+   ```json
+   {
+     "mcpServers": {
+       "voicenotetaker": {
+         "command": "/Volumes/NINJA_EXT/PersonalApplications/ADKApplications/VoiceNoteTaker/.venv/bin/python",
+         "args": ["-B", "-m", "voicenotetaker.mcp_server"],
+         "env": { "PYTHONDONTWRITEBYTECODE": "1" }
+       }
+     }
+   }
+   ```
+2. **OpenAI Codex** (already registered in workspace root `.codex/config.toml` — open `ADKApplications/` as the root):
+   ```toml
+   [mcp_servers.voicenotetaker]
+   command = "VoiceNoteTaker/.venv/bin/python"
+   args = ["-B", "-m", "voicenotetaker.mcp_server"]
+   cwd = "."
+   startup_timeout_sec = 10
+   tool_timeout_sec = 30
+   ```
+3. **Claude Code** (already registered in workspace root `.mcp.json` — open `ADKApplications/` as the root):
+   ```json
+   {
+     "mcpServers": {
+       "voicenotetaker": {
+         "command": "${CLAUDE_PROJECT_DIR}/VoiceNoteTaker/.venv/bin/python",
+         "args": ["-B", "-m", "voicenotetaker.mcp_server"]
+       }
+     }
+   }
+   ```
+
+### Security & Offline Guarantees
+
+- **Works while powered off:** Reads your Markdown vault and summary cache directly from disk — no web server (`:8810`) or `llama-server` needed.
+- **Strictly read-only:** Cannot create, edit, ingest, or delete notes, modify wiki pages, or start/stop servers.
+- **Zero secret exposure & path jail:** Never reads `data/.secrets/.gemini_api_key`, `.env` API keys, or audio files, and blocks any `..` path traversal or escaping symlinks.
+- **Zero cloud cost or extra dependencies:** Pure Python standard-library stdio JSON-RPC 2.0; never calls Gemini APIs or opens a network port.
 
 ---
 

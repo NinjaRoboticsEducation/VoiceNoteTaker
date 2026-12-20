@@ -198,6 +198,19 @@ export interface DraftState {
   updated_at: string;
 }
 
+export interface NoteSummary {
+  note_id: string;
+  content_sha256: string;
+  language: string;
+  tldr: string;
+  key_topics: string[];
+  summary_markdown: string;
+  model_used: string;
+  provider: string;
+  fallback_used: boolean;
+  generated_at: string;
+}
+
 export interface SavedNoteSummary {
   id: string;
   title: string;
@@ -209,6 +222,8 @@ export interface SavedNoteSummary {
   ingestion_status: IngestionStatus;
   locked: boolean;
   word_count: number;
+  has_summary?: boolean;
+  ai_tldr?: string;
 }
 
 export interface SavedNoteDetail extends SavedNoteSummary {
@@ -216,6 +231,45 @@ export interface SavedNoteDetail extends SavedNoteSummary {
   final_transcript: string;
   wiki_reference_path: string | null;
   source_id: string | null;
+  ai_summary?: NoteSummary | null;
+}
+
+export interface NoteSummaryResult {
+  note_id: string;
+  summary: NoteSummary;
+  note: SavedNoteDetail;
+}
+
+export interface OwnedServiceInfo {
+  id: string;
+  label: string;
+  pid: number;
+  port: number | null;
+  running: boolean;
+}
+
+export interface SharedServiceInfo {
+  id: string;
+  label: string;
+  url: string;
+  note: string;
+}
+
+export interface ActiveJobsInfo {
+  downloads_running: number;
+  teleprompter_active: boolean;
+}
+
+export interface SystemServicesStatus {
+  owned_services: OwnedServiceInfo[];
+  shared_services: SharedServiceInfo[];
+  active_jobs: ActiveJobsInfo;
+}
+
+export interface ShutdownResponse {
+  shutting_down: boolean;
+  stopping_services: Array<string | OwnedServiceInfo>;
+  untouched_shared_services: Array<string | SharedServiceInfo>;
 }
 
 export interface FinalizeDraftResult {
