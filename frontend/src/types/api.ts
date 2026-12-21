@@ -4,6 +4,7 @@ export type SpeakingLanguage = 'en' | 'ja' | 'zh-Hant' | 'zh-Hans';
 export type AIMode = 'local' | 'cloud' | 'hybrid';
 export type GeminiPlanTier = 'free' | 'paid';
 export type ProviderOverride = 'local' | 'gemini';
+export type TranscriptionSource = 'high_accuracy' | 'live_preview';
 export type IngestionStatus = 'not_ingested' | 'ingested';
 
 export interface GeminiQuotaProfile {
@@ -58,6 +59,7 @@ export interface HealthStatus {
   app: string;
   version: string;
   port: number;
+  studio_live_ws?: boolean;
   llm: {
     status: ServiceHealthState;
     url: string;
@@ -138,6 +140,7 @@ export interface StudioDraftEdits {
   activeStage: 'capture' | 'stage1' | 'stage2';
   stage1ProviderOverride: '' | ProviderOverride;
   stage2ProviderOverride: '' | ProviderOverride;
+  livePreviewEnabled?: boolean;
 }
 
 export interface ModelDownloadStatus {
@@ -179,6 +182,7 @@ export interface AudioClipItem {
   order: number;
   duration_seconds: number;
   size_bytes: number;
+  live_transcript?: string;
 }
 
 export interface DraftState {
@@ -345,6 +349,44 @@ export interface TeleprompterPrepareResponse {
   whisper_tiny_running: boolean;
 }
 
+export interface StudioLiveStatusMessage {
+  type: 'status';
+  state?: string;
+  engine?: string;
+  message?: string;
+}
+
+export interface StudioLiveTranscriptMessage {
+  type: 'transcript';
+  text: string;
+  is_final: boolean;
+  engine?: string;
+}
+
+export interface StudioLiveNoticeMessage {
+  type: 'notice';
+  code: string;
+  message: string;
+  engine?: string;
+}
+
+export interface StudioLiveFlushedMessage {
+  type: 'flushed';
+}
+
+export interface StudioLiveErrorMessage {
+  type: 'error';
+  message: string;
+  code?: string;
+}
+
+export type StudioLiveWsMessage =
+  | StudioLiveStatusMessage
+  | StudioLiveTranscriptMessage
+  | StudioLiveNoticeMessage
+  | StudioLiveFlushedMessage
+  | StudioLiveErrorMessage;
+
 export interface TeleprompterCueMessage {
   type: 'cue';
   current_index: number;
@@ -354,6 +396,7 @@ export interface TeleprompterCueMessage {
   off_script: boolean;
   heard_text?: string;
   tracker_engine?: string;
+  is_final?: boolean;
 }
 
 export interface TeleprompterNoticeMessage {
@@ -362,7 +405,29 @@ export interface TeleprompterNoticeMessage {
   message: string;
 }
 
-export type TeleprompterWsMessage = TeleprompterCueMessage | TeleprompterNoticeMessage;
+export interface TeleprompterStatusMessage {
+  type: 'status';
+  state?: string;
+  engine?: string;
+  message?: string;
+}
+
+export interface TeleprompterFlushedMessage {
+  type: 'flushed';
+}
+
+export interface TeleprompterErrorMessage {
+  type: 'error';
+  message: string;
+  code?: string;
+}
+
+export type TeleprompterWsMessage =
+  | TeleprompterCueMessage
+  | TeleprompterNoticeMessage
+  | TeleprompterStatusMessage
+  | TeleprompterFlushedMessage
+  | TeleprompterErrorMessage;
 
 export interface TeleprompterOpenTarget {
   title: string;

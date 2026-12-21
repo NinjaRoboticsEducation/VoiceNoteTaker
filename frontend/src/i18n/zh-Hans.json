@@ -200,7 +200,25 @@
     "chunkProgress": "分段 {current}/{total}",
     "segmentProgress": "区段 {current}/{total}",
     "cachedChunkTag": "已缓存",
-    "unsavedChangesBadge": "已保留编辑"
+    "unsavedChangesBadge": "已保留编辑",
+    "livePreviewToggleLabel": "实时预览",
+    "livePreviewToggleHint": "录音时同步显示识别文字（完整音频仍会独立安全保存）",
+    "livePreviewHeading": "实时语音预览",
+    "livePreviewWarming": "正在预热启动实时预览...",
+    "livePreviewListening": "正在等待语音输入...",
+    "livePreviewFinalizing": "正在完成实时预览文字...",
+    "livePreviewEngineLocal": "本地 Whisper Tiny",
+    "livePreviewEngineGemini": "Gemini Live",
+    "livePreviewUnavailable": "实时预览暂不可用（音频仍安全录制中）",
+    "livePreviewRestartRequired": "请重启 VoiceNoteTaker 服务（./stop.sh && ./start.sh）以启用实时预览。完整音频仍安全录制中。",
+    "liveFallbackDefault": "云端实时预览不可用，本次录音已自动切换至本地 whisper-tiny。",
+    "livePreviewSpeechActive": "检测到语音",
+    "clipTranscriptLabel": "实时预览",
+    "editTranscriptBtn": "编辑预览",
+    "saveTranscriptBtn": "保存",
+    "cancelTranscriptBtn": "取消",
+    "polishLivePreviewBtn": "润色实时预览",
+    "retranscribeHighAccuracyBtn": "重新转写并润色（高精度）"
   },
   "noteDetail": {
     "backToHome": "返回概览",
@@ -300,7 +318,14 @@
     "modeWhisperPcm": "Whisper PCM",
     "heardPrefix": "听到",
     "webSpeechFallbackNotice": "浏览器 Speech API 不可用或被阻止 — 已切换至 Whisper PCM。",
-    "cloudFallbackNotice": "云端实时追踪不可用 — 已切换至本地 whisper-tiny。"
+    "cloudFallbackNotice": "云端实时追踪不可用 — 已切换至本地 whisper-tiny。",
+    "engineLocalWhisper": "本地 Whisper Tiny",
+    "engineGeminiLive": "Gemini Live",
+    "engineWebSpeech": "浏览器 Speech API",
+    "warmingUp": "正在启动实时追踪引擎...",
+    "wsError": "实时追踪连接失败 — 请使用键盘／点击控制或重试。",
+    "micDenied": "麦克风权限被拒绝或不可用 — 请改用键盘／点击控制。",
+    "speechDetected": "检测到语音"
   },
   "askWiki": {
     "title": "Ask Wiki 与内容混编工作室",

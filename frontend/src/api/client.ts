@@ -20,6 +20,7 @@ import type {
   TemplateDefinition,
   TemplateId,
   TemplatePayload,
+  TranscriptionSource,
   WikiMaintenanceReport,
   WikiStats,
 } from '@/types/api';
@@ -285,16 +286,34 @@ export const apiClient = {
     file: Blob,
     filename: string,
     durationSeconds?: number,
+    liveTranscript?: string,
   ): Promise<DraftState> {
     const formData = new FormData();
     formData.append('file', file, filename);
     if (durationSeconds !== undefined) {
       formData.append('duration_seconds', String(durationSeconds));
     }
+    if (liveTranscript && liveTranscript.trim()) {
+      formData.append('live_transcript', liveTranscript.trim());
+    }
     return requestJson<DraftState>(`/drafts/${encodeURIComponent(draftId)}/clips`, {
       method: 'POST',
       body: formData,
     });
+  },
+
+  updateClipTranscript(
+    draftId: string,
+    clipId: string,
+    liveTranscript: string,
+  ): Promise<DraftState> {
+    return requestJson<DraftState>(
+      `/drafts/${encodeURIComponent(draftId)}/clips/${encodeURIComponent(clipId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ live_transcript: liveTranscript }),
+      },
+    );
   },
 
   getClipAudioUrl(draftId: string, clipId: string): string {
@@ -319,10 +338,12 @@ export const apiClient = {
     draftId: string,
     speakingLanguage?: SpeakingLanguage,
     providerOverride?: ProviderOverride | null,
+    transcriptionSource?: TranscriptionSource,
   ): Promise<DraftState> {
     const body: Record<string, unknown> = {};
     if (speakingLanguage) body.speaking_language = speakingLanguage;
     if (providerOverride) body.provider_override = providerOverride;
+    if (transcriptionSource) body.transcription_source = transcriptionSource;
     return requestJson<DraftState>(`/drafts/${encodeURIComponent(draftId)}/refine`, {
       method: 'POST',
       body: JSON.stringify(body),
@@ -334,9 +355,11 @@ export const apiClient = {
     speakingLanguage: SpeakingLanguage,
     handlers: SseEventHandlers,
     providerOverride?: ProviderOverride | null,
+    transcriptionSource?: TranscriptionSource,
   ): Promise<void> {
     const body: Record<string, unknown> = { speaking_language: speakingLanguage };
     if (providerOverride) body.provider_override = providerOverride;
+    if (transcriptionSource) body.transcription_source = transcriptionSource;
     return consumeSse(`/drafts/${encodeURIComponent(draftId)}/refine/stream`, body, handlers);
   },
 
@@ -497,6 +520,11 @@ export const apiClient = {
   getTeleprompterWsUrl(): string {
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     return `${proto}//${window.location.host}/ws/teleprompter`;
+  },
+
+  getStudioLiveWsUrl(): string {
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${proto}//${window.location.host}/ws/studio/live-transcribe`;
   },
 
   // 7. System Services & Safe Power Off

@@ -10,6 +10,7 @@ import {
   Mic,
   MonitorPlay,
   Pause,
+  Pencil,
   Play,
   Save,
   Settings2,
@@ -31,10 +32,17 @@ import type {
   ProviderOverride,
   SpeakingLanguage,
   StudioDraftEdits,
+  StudioLiveWsMessage,
   TeleprompterOpenTarget,
   TemplateDefinition,
   TemplateId,
+  TranscriptionSource,
 } from '@/types/api';
+import {
+  createLiveAudioTap,
+  type LiveAudioMode,
+  type LiveAudioTapHandle,
+} from '@/utils/liveAudioCapture';
 
 interface StudioRecorderProps {
   draft: DraftState | null;
@@ -114,6 +122,25 @@ function probeAudioFileDuration(file: File): Promise<number | null> {
   });
 }
 
+function joinLiveSegments(prev: string, next: string, lang: SpeakingLanguage): string {
+  const cleanPrev = prev.trim();
+  const cleanNext = next.trim();
+  if (!cleanNext) return cleanPrev;
+  if (!cleanPrev) return cleanNext;
+  if (cleanPrev === cleanNext || cleanPrev.endsWith(cleanNext)) return cleanPrev;
+  const isCjk = lang === 'ja' || lang === 'zh-Hant' || lang === 'zh-Hans';
+  const endsWithCjk = /[\u3040-\u30ff\u3400-\u9fff]$/.test(cleanPrev);
+  const startsWithCjk = /^[\u3040-\u30ff\u3400-\u9fff]/.test(cleanNext);
+  const sep = isCjk && endsWithCjk && startsWithCjk ? '' : ' ';
+  return `${cleanPrev}${sep}${cleanNext}`;
+}
+
+function formatLiveEngineBadge(engine: string, t: (key: string) => string): string {
+  return engine.toLowerCase().includes('gemini')
+    ? t('studio.livePreviewEngineGemini')
+    : t('studio.livePreviewEngineLocal');
+}
+
 function getInitialStage(draft: DraftState | null): 'capture' | 'stage1' | 'stage2' {
   if (draft?.status === 'awaiting_stage2_review') return 'stage2';
   if (draft?.status === 'awaiting_stage1_review') return 'stage1';
@@ -191,6 +218,23 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
   const [stage2ProviderOverride, setStage2ProviderOverride] = useState<'' | ProviderOverride>(
     matchingPersisted?.stage2ProviderOverride ?? '',
   );
+  const [livePreviewEnabled, setLivePreviewEnabled] = useState<boolean>(
+    matchingPersisted?.livePreviewEnabled ?? true,
+  );
+  const [studioLiveWsSupported, setStudioLiveWsSupported] = useState<boolean | null>(null);
+  const [liveStatus, setLiveStatus] = useState<
+    'idle' | 'warming' | 'listening' | 'finalizing' | 'error'
+  >('idle');
+  const [liveEngine, setLiveEngine] = useState('local_whisper_tiny');
+  const [liveFinalText, setLiveFinalText] = useState('');
+  const [liveInterimText, setLiveInterimText] = useState('');
+  const [liveFallbackNotice, setLiveFallbackNotice] = useState<string | null>(null);
+  const [liveError, setLiveError] = useState<string | null>(null);
+  const [liveSpeechActive, setLiveSpeechActive] = useState(false);
+
+  const [editingClipId, setEditingClipId] = useState<string | null>(null);
+  const [editingTranscriptText, setEditingTranscriptText] = useState('');
+  const [savingTranscriptClipId, setSavingTranscriptClipId] = useState<string | null>(null);
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -201,6 +245,12 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
   const activeLimitRef = useRef<number | null>(null);
   const audioPlayerRef = useRef<HTMLAudioElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const liveWsRef = useRef<WebSocket | null>(null);
+  const liveTapRef = useRef<LiveAudioTapHandle | null>(null);
+  const liveModeRef = useRef<LiveAudioMode>('local-whisper-tiny');
+  const liveFinalTextRef = useRef('');
+  const liveFlushResolveRef = useRef<(() => void) | null>(null);
+  const lastLiveLevelUpdateRef = useRef(0);
   const syncedDraftIdRef = useRef<string | null>(
     matchingPersisted ? (draft?.draft_id ?? null) : (draft?.draft_id ?? null),
   );
@@ -255,6 +305,14 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
       .catch(() => {
         // use DEFAULT_TEMPLATES fallback
       });
+    apiClient
+      .getHealth()
+      .then((h) => {
+        setStudioLiveWsSupported(Boolean(h.studio_live_ws));
+      })
+      .catch(() => {
+        // unknown until user records
+      });
   }, []);
 
   // Only hydrate from backend draft when switching to a different draft ID (never wipe unsaved edits!)
@@ -295,6 +353,7 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
       activeStage,
       stage1ProviderOverride,
       stage2ProviderOverride,
+      livePreviewEnabled,
     });
   }, [
     draft?.draft_id,
@@ -307,12 +366,41 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
     activeStage,
     stage1ProviderOverride,
     stage2ProviderOverride,
+    livePreviewEnabled,
     onPersistedEditsChange,
   ]);
+
+  const cleanupLivePreview = () => {
+    if (liveFlushResolveRef.current) {
+      const done = liveFlushResolveRef.current;
+      liveFlushResolveRef.current = null;
+      done();
+    }
+    if (liveTapRef.current) {
+      liveTapRef.current.stop();
+      liveTapRef.current = null;
+    }
+    if (liveWsRef.current) {
+      const ws = liveWsRef.current;
+      liveWsRef.current = null;
+      ws.onclose = null;
+      ws.onerror = null;
+      try {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'stop' }));
+        }
+        ws.close();
+      } catch {
+        // ignore
+      }
+    }
+    setLiveSpeechActive(false);
+  };
 
   useEffect(() => {
     return () => {
       if (timerRef.current) window.clearInterval(timerRef.current);
+      cleanupLivePreview();
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((tr) => tr.stop());
       }
@@ -329,9 +417,28 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
     return created;
   };
 
+  const resolveLiveInitialMode = (): LiveAudioMode => {
+    if (stage1ProviderOverride === 'local') return 'local-whisper-tiny';
+    if (stage1ProviderOverride === 'gemini') return 'gemini-live';
+    const sttProvider =
+      settings?.ai_mode === 'local'
+        ? 'local'
+        : settings?.ai_mode === 'cloud'
+          ? 'gemini'
+          : settings?.task_routing?.transcription?.provider;
+    return sttProvider === 'gemini' ? 'gemini-live' : 'local-whisper-tiny';
+  };
+
   const handleStartRecording = async () => {
     setErrorMessage(null);
     setAutoStopNotice(null);
+    setLiveError(null);
+    setLiveFallbackNotice(null);
+    setLiveFinalText('');
+    setLiveInterimText('');
+    liveFinalTextRef.current = '';
+    setLiveStatus('idle');
+    setLiveSpeechActive(false);
     autoStopTriggeredRef.current = false;
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
       setErrorMessage(t('studio.micDenied'));
@@ -339,6 +446,17 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
     }
     try {
       const activeDraft = await ensureDraft();
+      let liveSupported = studioLiveWsSupported;
+      if (livePreviewEnabled && (liveSupported === null || liveSupported === false)) {
+        try {
+          const h = await apiClient.getHealth();
+          liveSupported = Boolean(h.studio_live_ws);
+          setStudioLiveWsSupported(liveSupported);
+        } catch {
+          liveSupported = studioLiveWsSupported;
+        }
+      }
+
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       streamRef.current = stream;
       const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
@@ -354,6 +472,153 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
       recordSecondsRef.current = 0;
       setRecordSeconds(0);
 
+      // Start Live Speech Preview independently so any WS failure never disrupts clip recording
+      if (livePreviewEnabled) {
+        if (liveSupported === false) {
+          setLiveError(t('studio.livePreviewRestartRequired'));
+          setLiveStatus('error');
+        } else {
+          const initialMode = resolveLiveInitialMode();
+          liveModeRef.current = initialMode;
+          setLiveEngine(initialMode === 'gemini-live' ? 'gemini_live' : 'local_whisper_tiny');
+          setLiveStatus('warming');
+          try {
+            const ws = new WebSocket(apiClient.getStudioLiveWsUrl());
+            liveWsRef.current = ws;
+
+            ws.onopen = () => {
+              ws.send(
+                JSON.stringify({
+                  type: 'init',
+                  draft_id: activeDraft.draft_id,
+                  language: speakingLanguage,
+                  provider_override: stage1ProviderOverride || undefined,
+                }),
+              );
+            };
+
+            ws.onmessage = (event) => {
+              try {
+                const msg = JSON.parse(String(event.data)) as StudioLiveWsMessage;
+                if (msg.type === 'status') {
+                  if (msg.engine) setLiveEngine(msg.engine);
+                  if (
+                    msg.state === 'warming' ||
+                    msg.state === 'loading' ||
+                    msg.state === 'starting'
+                  ) {
+                    setLiveStatus('warming');
+                  } else if (msg.state === 'listening' || msg.state === 'ready') {
+                    setLiveStatus('listening');
+                    setLiveError(null);
+                  } else if (msg.state === 'error') {
+                    setLiveStatus('error');
+                    if (msg.message) setLiveError(msg.message);
+                  }
+                } else if (msg.type === 'transcript') {
+                  if (msg.engine) setLiveEngine(msg.engine);
+                  const chunkText = (msg.text || '').trim();
+                  if (msg.is_final) {
+                    if (chunkText) {
+                      const nextFinal = joinLiveSegments(
+                        liveFinalTextRef.current,
+                        chunkText,
+                        speakingLanguage,
+                      );
+                      liveFinalTextRef.current = nextFinal;
+                      setLiveFinalText(nextFinal);
+                    }
+                    setLiveInterimText('');
+                  } else {
+                    // Replace interim hypothesis in place (never append/duplicate)
+                    setLiveInterimText(chunkText);
+                  }
+                  setLiveStatus('listening');
+                  setLiveError(null);
+                } else if (msg.type === 'notice') {
+                  setLiveFallbackNotice(msg.message || t('studio.liveFallbackDefault'));
+                  if (msg.code === 'cloud_fallback_local') {
+                    liveModeRef.current = 'local-whisper-tiny';
+                    liveTapRef.current?.setMode('local-whisper-tiny');
+                    setLiveEngine('local_whisper_tiny');
+                  } else if (msg.engine) {
+                    setLiveEngine(msg.engine);
+                  }
+                } else if (msg.type === 'flushed') {
+                  if (liveFlushResolveRef.current) {
+                    const done = liveFlushResolveRef.current;
+                    liveFlushResolveRef.current = null;
+                    done();
+                  }
+                } else if (msg.type === 'error') {
+                  setLiveError(msg.message || t('studio.livePreviewUnavailable'));
+                  setLiveStatus('error');
+                }
+              } catch {
+                // ignore malformed WS frames
+              }
+            };
+
+            ws.onerror = () => {
+              if (liveWsRef.current === ws) {
+                setLiveError(t('studio.livePreviewUnavailable'));
+                setLiveStatus('error');
+              }
+            };
+
+            ws.onclose = () => {
+              if (liveFlushResolveRef.current) {
+                const done = liveFlushResolveRef.current;
+                liveFlushResolveRef.current = null;
+                done();
+              }
+              if (liveWsRef.current === ws) {
+                liveWsRef.current = null;
+                if (liveTapRef.current) {
+                  liveTapRef.current.stop();
+                  liveTapRef.current = null;
+                }
+                setLiveSpeechActive(false);
+              }
+            };
+
+            const tap = createLiveAudioTap(stream, {
+              mode: initialMode,
+              profile: 'studio',
+              onChunk: (wavBuffer) => {
+                if (
+                  liveWsRef.current === ws &&
+                  ws.readyState === WebSocket.OPEN &&
+                  ws.bufferedAmount < 256_000
+                ) {
+                  ws.send(wavBuffer);
+                }
+              },
+              onPauseFlush: () => {
+                if (
+                  liveWsRef.current === ws &&
+                  ws.readyState === WebSocket.OPEN &&
+                  liveModeRef.current === 'gemini-live'
+                ) {
+                  ws.send(JSON.stringify({ type: 'flush' }));
+                }
+              },
+              onLevel: (_rms, _threshold, isSpeech) => {
+                const now = Date.now();
+                if (now - lastLiveLevelUpdateRef.current >= 120) {
+                  lastLiveLevelUpdateRef.current = now;
+                  setLiveSpeechActive(isSpeech);
+                }
+              },
+            });
+            liveTapRef.current = tap;
+          } catch {
+            setLiveError(t('studio.livePreviewUnavailable'));
+            setLiveStatus('error');
+          }
+        }
+      }
+
       recorder.ondataavailable = (ev) => {
         if (ev.data.size > 0) chunksRef.current.push(ev.data);
       };
@@ -363,10 +628,47 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
           window.clearInterval(timerRef.current);
           timerRef.current = null;
         }
+        // Flush and stop the audio tap BEFORE stopping stream tracks
+        if (liveTapRef.current) {
+          const tap = liveTapRef.current;
+          liveTapRef.current = null;
+          tap.flush();
+          tap.stop();
+        }
+        setLiveSpeechActive(false);
         stream.getTracks().forEach((tr) => tr.stop());
         streamRef.current = null;
         setIsRecording(false);
 
+        // Wait up to 1.2s for the server to flush final preview text before saving the clip
+        const ws = liveWsRef.current;
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          setLiveStatus('finalizing');
+          await new Promise<void>((resolve) => {
+            const timeoutId = window.setTimeout(() => {
+              if (liveFlushResolveRef.current) {
+                liveFlushResolveRef.current = null;
+              }
+              resolve();
+            }, 1200);
+            liveFlushResolveRef.current = () => {
+              window.clearTimeout(timeoutId);
+              resolve();
+            };
+            try {
+              ws.send(JSON.stringify({ type: 'flush' }));
+            } catch {
+              window.clearTimeout(timeoutId);
+              liveFlushResolveRef.current = null;
+              resolve();
+            }
+          });
+        }
+        cleanupLivePreview();
+        setLiveStatus('idle');
+        setLiveInterimText('');
+
+        const finalLiveTranscript = liveFinalTextRef.current.trim();
         const blob = new Blob(chunksRef.current, {
           type: recorder.mimeType || 'audio/webm',
         });
@@ -379,6 +681,7 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
               blob,
               filename,
               Math.max(1, recordSecondsRef.current),
+              finalLiveTranscript || undefined,
             );
             onDraftChange(updated);
           } catch (err) {
@@ -405,6 +708,7 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
         }
       }, 1000);
     } catch {
+      cleanupLivePreview();
       setErrorMessage(t('studio.micDenied'));
     }
   };
@@ -519,6 +823,31 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
     }
   };
 
+  const handleStartEditTranscript = (clip: AudioClipItem) => {
+    setEditingClipId(clip.clip_id);
+    setEditingTranscriptText(clip.live_transcript ?? '');
+  };
+
+  const handleSaveClipTranscript = async (clipId: string) => {
+    if (!draft) return;
+    setSavingTranscriptClipId(clipId);
+    setErrorMessage(null);
+    try {
+      const updated = await apiClient.updateClipTranscript(
+        draft.draft_id,
+        clipId,
+        editingTranscriptText.trim(),
+      );
+      onDraftChange(updated);
+      setEditingClipId(null);
+      setEditingTranscriptText('');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to update clip preview');
+    } finally {
+      setSavingTranscriptClipId(null);
+    }
+  };
+
   const applyStreamProgress = (payload: Record<string, unknown>, fallbackMsg: string) => {
     const pct = typeof payload.pct === 'number' ? payload.pct : undefined;
     const elapsed =
@@ -562,7 +891,7 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
     setRefineProgressLabel(msg);
   };
 
-  const handleRefine = async () => {
+  const handleRefine = async (transcriptionSource: TranscriptionSource = 'high_accuracy') => {
     if (!draft || draft.clips.length === 0) return;
     setErrorMessage(null);
     setFallbackNotice(null);
@@ -610,6 +939,7 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
           },
         },
         override,
+        transcriptionSource,
       );
       if (!pausedReceived) {
         const refreshed = await apiClient.getDraft(draft.draft_id);
@@ -628,7 +958,12 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
         // Transport-level fallback to non-streaming POST /refine
         try {
           setAiProgressMessage(t('studio.progressTranscribing'));
-          const updated = await apiClient.refineDraft(draft.draft_id, speakingLanguage, override);
+          const updated = await apiClient.refineDraft(
+            draft.draft_id,
+            speakingLanguage,
+            override,
+            transcriptionSource,
+          );
           onDraftChange(updated);
           if (updated.stage1_cleaned_draft) {
             setCleanedDraftText(updated.stage1_cleaned_draft);
@@ -834,6 +1169,10 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
   };
 
   const clips = draft?.clips ?? [];
+  const hasAnyLiveTranscript = useMemo(
+    () => clips.some((c) => Boolean(c.live_transcript && c.live_transcript.trim())),
+    [clips],
+  );
 
   return (
     <div className={`mx-auto max-w-5xl space-y-5 p-4 sm:p-6 ${draggedClipId ? 'is-dragging' : ''}`}>
@@ -1085,7 +1424,25 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
                 )}
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <label
+                  htmlFor="studio-live-preview-toggle"
+                  className="hairline-border inline-flex cursor-pointer items-center gap-2 rounded-[4px] bg-[#f1faee] px-2.5 py-2 text-xs font-medium text-[#1a2332]"
+                  title={t('studio.livePreviewToggleHint')}
+                >
+                  <input
+                    id="studio-live-preview-toggle"
+                    data-testid="live-preview-toggle"
+                    type="checkbox"
+                    role="switch"
+                    checked={livePreviewEnabled}
+                    disabled={isRecording}
+                    onChange={(e) => setLivePreviewEnabled(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-[#2d8b8b] disabled:opacity-50"
+                  />
+                  <span>{t('studio.livePreviewToggleLabel')}</span>
+                </label>
+
                 <input
                   ref={fileInputRef}
                   type="file"
@@ -1123,6 +1480,115 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
                 />
               </div>
             )}
+
+            {/* Live Speech Preview Sheet */}
+            {livePreviewEnabled &&
+              (isRecording ||
+                liveStatus === 'finalizing' ||
+                liveFinalText ||
+                liveInterimText ||
+                liveError ||
+                liveFallbackNotice) && (
+                <div
+                  data-testid="live-preview-sheet"
+                  className="hairline-border mt-2 space-y-2 rounded-[8px] bg-[#f1faee] p-3.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="font-heading font-semibold text-[#1a2332]">
+                        {t('studio.livePreviewHeading')}
+                      </span>
+                      <span
+                        data-testid="live-preview-engine-badge"
+                        className="rounded-[4px] bg-[#243247] px-2 py-0.5 text-[11px] font-medium text-[#a8dadc]"
+                      >
+                        {formatLiveEngineBadge(liveEngine, t)}
+                      </span>
+                      {liveStatus === 'warming' && (
+                        <span className="inline-flex items-center gap-1 text-[11px] text-[#4a5b6c]">
+                          <Loader2 className="h-3 w-3 animate-spin text-[#2d8b8b]" aria-hidden="true" />
+                          <span>{t('studio.livePreviewWarming')}</span>
+                        </span>
+                      )}
+                      {liveStatus === 'finalizing' && (
+                        <span className="inline-flex items-center gap-1 text-[11px] text-[#237171]">
+                          <Loader2 className="h-3 w-3 animate-spin text-[#2d8b8b]" aria-hidden="true" />
+                          <span>{t('studio.livePreviewFinalizing')}</span>
+                        </span>
+                      )}
+                      {liveStatus === 'listening' && liveSpeechActive && (
+                        <span className="inline-flex items-center gap-1 rounded-[4px] bg-[#2d8b8b]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#237171]">
+                          <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#2d8b8b]" aria-hidden="true" />
+                          <span>{t('studio.livePreviewSpeechActive')}</span>
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {liveFallbackNotice && (
+                    <div
+                      role="status"
+                      aria-live="polite"
+                      data-testid="live-preview-fallback-notice"
+                      className="flex items-start justify-between gap-2 rounded-[4px] border border-[#b8732a]/35 bg-[#fdf5eb] px-2.5 py-1.5 text-[11px] text-[#8f5414]"
+                    >
+                      <div className="flex items-start gap-1.5">
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#b8732a]" aria-hidden="true" />
+                        <span>{liveFallbackNotice}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setLiveFallbackNotice(null)}
+                        aria-label={t('common.dismiss')}
+                        className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] text-[#8f5414] hover:bg-[#b8732a]/15"
+                      >
+                        <X className="h-3 w-3" aria-hidden="true" />
+                      </button>
+                    </div>
+                  )}
+
+                  {liveError && (
+                    <div
+                      role="alert"
+                      data-testid="live-preview-error"
+                      className="flex items-start gap-1.5 rounded-[4px] border border-[#b8732a]/35 bg-[#fdf5eb] px-2.5 py-1.5 text-[11px] text-[#8f5414]"
+                    >
+                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#b8732a]" aria-hidden="true" />
+                      <span>{liveError}</span>
+                    </div>
+                  )}
+
+                  <div
+                    aria-live="polite"
+                    className="min-h-[2.75rem] rounded-[4px] border border-[#1a2332]/10 bg-[#ffffff] px-3 py-2 font-body text-sm leading-relaxed text-[#1a2332]"
+                  >
+                    {liveFinalText || liveInterimText ? (
+                      <>
+                        {liveFinalText && (
+                          <span data-testid="live-preview-final" className="text-[#1a2332]">
+                            {liveFinalText}
+                          </span>
+                        )}
+                        {liveFinalText && liveInterimText && ' '}
+                        {liveInterimText && (
+                          <span
+                            data-testid="live-preview-interim"
+                            className="italic text-[#4a5b6c]"
+                          >
+                            {liveInterimText}
+                          </span>
+                        )}
+                      </>
+                    ) : (
+                      <span className="text-xs text-[#4a5b6c]">
+                        {liveStatus === 'warming'
+                          ? t('studio.livePreviewWarming')
+                          : t('studio.livePreviewListening')}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
           </div>
 
           {/* Clips List */}
@@ -1160,93 +1626,157 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
                         setDraggedClipId(null);
                         setDragOverClipId(null);
                       }}
-                      className={`flex flex-wrap items-center justify-between gap-3 py-3 transition-colors ${
+                      className={`py-3 transition-colors ${
                         isDragOver ? 'border-t-2 border-[#2d8b8b] bg-[#a8dadc]/15' : ''
                       }`}
                     >
-                      <div className="flex items-center gap-3">
-                        <span
-                          className="drag-handle inline-flex h-8 w-8 items-center justify-center rounded-[4px] text-[#4a5b6c] hover:bg-[#f1faee] hover:text-[#1a2332]"
-                          title={t('studio.dragHandleLabel', { index: idx + 1 })}
-                        >
-                          <GripVertical className="h-4 w-4" aria-hidden="true" />
-                        </span>
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex items-center gap-3">
+                          <span
+                            className="drag-handle inline-flex h-8 w-8 items-center justify-center rounded-[4px] text-[#4a5b6c] hover:bg-[#f1faee] hover:text-[#1a2332]"
+                            title={t('studio.dragHandleLabel', { index: idx + 1 })}
+                          >
+                            <GripVertical className="h-4 w-4" aria-hidden="true" />
+                          </span>
 
-                        <button
-                          type="button"
-                          onClick={() => handleTogglePlayClip(clip)}
-                          aria-label={isPlaying ? t('studio.pauseClip') : t('studio.playClip')}
-                          className="inline-flex h-8 w-8 items-center justify-center rounded-[4px] bg-[#2d8b8b] text-white hover:bg-[#237171]"
-                        >
-                          {isPlaying ? (
-                            <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                          <button
+                            type="button"
+                            onClick={() => handleTogglePlayClip(clip)}
+                            aria-label={isPlaying ? t('studio.pauseClip') : t('studio.playClip')}
+                            className="inline-flex h-8 w-8 items-center justify-center rounded-[4px] bg-[#2d8b8b] text-white hover:bg-[#237171]"
+                          >
+                            {isPlaying ? (
+                              <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                            ) : (
+                              <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                            )}
+                          </button>
+
+                          <div>
+                            <div className="text-sm font-medium text-[#1a2332]">
+                              {t('studio.clipLabel', { index: idx + 1 })}
+                            </div>
+                            <div className="tabular-nums text-xs text-[#4a5b6c]">
+                              {formatDuration(clip.duration_seconds)} · {formatBytes(clip.size_bytes)} ·{' '}
+                              {clip.filename}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleMoveClip(idx, -1)}
+                            disabled={idx === 0}
+                            aria-label={t('studio.moveUp')}
+                            className="hairline-border inline-flex h-8 w-8 items-center justify-center rounded-[4px] text-[#1a2332] hover:bg-[#f1faee] disabled:opacity-35"
+                          >
+                            <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleMoveClip(idx, 1)}
+                            disabled={idx === clips.length - 1}
+                            aria-label={t('studio.moveDown')}
+                            className="hairline-border inline-flex h-8 w-8 items-center justify-center rounded-[4px] text-[#1a2332] hover:bg-[#f1faee] disabled:opacity-35"
+                          >
+                            <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+
+                          {!isConfirming ? (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(clip.clip_id)}
+                              aria-label={t('studio.deleteClip')}
+                              className="hairline-border inline-flex h-8 w-8 items-center justify-center rounded-[4px] text-[#c93b3b] hover:bg-[#c93b3b]/10"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
                           ) : (
-                            <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                            <div className="flex items-center gap-1.5 rounded-[4px] bg-[#c93b3b]/10 px-2 py-1">
+                              <span className="text-[11px] font-medium text-[#c93b3b]">
+                                {t('studio.confirmDeleteClip')}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="hairline-border rounded-[4px] bg-[#ffffff] px-2 py-0.5 text-[11px] text-[#1a2332]"
+                              >
+                                {t('studio.cancel')}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleConfirmDeleteClip(clip.clip_id)}
+                                className="rounded-[4px] bg-[#c93b3b] px-2 py-0.5 text-[11px] font-medium text-white"
+                              >
+                                {t('studio.confirm')}
+                              </button>
+                            </div>
                           )}
-                        </button>
-
-                        <div>
-                          <div className="text-sm font-medium text-[#1a2332]">
-                            {t('studio.clipLabel', { index: idx + 1 })}
-                          </div>
-                          <div className="tabular-nums text-xs text-[#4a5b6c]">
-                            {formatDuration(clip.duration_seconds)} · {formatBytes(clip.size_bytes)} ·{' '}
-                            {clip.filename}
-                          </div>
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => handleMoveClip(idx, -1)}
-                          disabled={idx === 0}
-                          aria-label={t('studio.moveUp')}
-                          className="hairline-border inline-flex h-8 w-8 items-center justify-center rounded-[4px] text-[#1a2332] hover:bg-[#f1faee] disabled:opacity-35"
-                        >
-                          <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleMoveClip(idx, 1)}
-                          disabled={idx === clips.length - 1}
-                          aria-label={t('studio.moveDown')}
-                          className="hairline-border inline-flex h-8 w-8 items-center justify-center rounded-[4px] text-[#1a2332] hover:bg-[#f1faee] disabled:opacity-35"
-                        >
-                          <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-
-                        {!isConfirming ? (
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteId(clip.clip_id)}
-                            aria-label={t('studio.deleteClip')}
-                            className="hairline-border inline-flex h-8 w-8 items-center justify-center rounded-[4px] text-[#c93b3b] hover:bg-[#c93b3b]/10"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
-                        ) : (
-                          <div className="flex items-center gap-1.5 rounded-[4px] bg-[#c93b3b]/10 px-2 py-1">
-                            <span className="text-[11px] font-medium text-[#c93b3b]">
-                              {t('studio.confirmDeleteClip')}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteId(null)}
-                              className="hairline-border rounded-[4px] bg-[#ffffff] px-2 py-0.5 text-[11px] text-[#1a2332]"
-                            >
-                              {t('studio.cancel')}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleConfirmDeleteClip(clip.clip_id)}
-                              className="rounded-[4px] bg-[#c93b3b] px-2 py-0.5 text-[11px] font-medium text-white"
-                            >
-                              {t('studio.confirm')}
-                            </button>
-                          </div>
-                        )}
-                      </div>
+                      {/* Inline Live Preview Transcript per clip */}
+                      {(clip.live_transcript?.trim() || editingClipId === clip.clip_id) && (
+                        <div className="ml-11 mt-2 rounded-[4px] border border-[#1a2332]/10 bg-[#f1faee]/70 px-3 py-2 text-xs">
+                          {editingClipId === clip.clip_id ? (
+                            <div className="space-y-2">
+                              <label
+                                htmlFor={`clip-transcript-${clip.clip_id}`}
+                                className="block font-heading text-[11px] font-semibold text-[#1a2332]"
+                              >
+                                {t('studio.clipTranscriptLabel')}
+                              </label>
+                              <textarea
+                                id={`clip-transcript-${clip.clip_id}`}
+                                rows={2}
+                                value={editingTranscriptText}
+                                onChange={(e) => setEditingTranscriptText(e.target.value)}
+                                className="hairline-border w-full rounded-[4px] bg-[#ffffff] p-2 font-body text-xs text-[#1a2332]"
+                              />
+                              <div className="flex items-center justify-end gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingClipId(null);
+                                    setEditingTranscriptText('');
+                                  }}
+                                  className="hairline-border rounded-[4px] bg-[#ffffff] px-2.5 py-1 text-[11px] font-medium text-[#1a2332] hover:bg-[#f1faee]"
+                                >
+                                  {t('studio.cancelTranscriptBtn')}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={savingTranscriptClipId === clip.clip_id}
+                                  onClick={() => handleSaveClipTranscript(clip.clip_id)}
+                                  className="inline-flex items-center gap-1 rounded-[4px] bg-[#2d8b8b] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#237171] disabled:opacity-50"
+                                >
+                                  <Save className="h-3 w-3" aria-hidden="true" />
+                                  <span>{t('studio.saveTranscriptBtn')}</span>
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="flex items-start justify-between gap-2">
+                              <p className="min-w-0 flex-1 whitespace-pre-wrap break-words text-[#1a2332]">
+                                <span className="mr-1.5 font-heading text-[10px] font-semibold uppercase tracking-wide text-[#237171]">
+                                  {t('studio.clipTranscriptLabel')}:
+                                </span>
+                                {clip.live_transcript}
+                              </p>
+                              <button
+                                type="button"
+                                onClick={() => handleStartEditTranscript(clip)}
+                                aria-label={t('studio.editTranscriptBtn')}
+                                className="hairline-border inline-flex shrink-0 items-center gap-1 rounded-[4px] bg-[#ffffff] px-2 py-0.5 text-[11px] font-medium text-[#1a2332] hover:bg-[#a8dadc]/25"
+                              >
+                                <Pencil className="h-3 w-3" aria-hidden="true" />
+                                <span>{t('studio.editTranscriptBtn')}</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </li>
                   );
                 })}
@@ -1276,19 +1806,48 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
                   <option value="gemini">{t('studio.providerGemini')}</option>
                 </select>
               </div>
-              <button
-                type="button"
-                onClick={handleRefine}
-                disabled={clips.length === 0 || isRefining}
-                className="inline-flex items-center gap-2 rounded-[4px] bg-[#2d8b8b] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#237171] disabled:opacity-50"
-              >
-                <Sparkles className="h-4 w-4" aria-hidden="true" />
-                <span>
-                  {isRefining
-                    ? refineProgressLabel ?? t('studio.refiningProgress')
-                    : t('studio.refineBtn')}
-                </span>
-              </button>
+              {hasAnyLiveTranscript ? (
+                <>
+                  <button
+                    type="button"
+                    data-testid="retranscribe-high-accuracy-btn"
+                    onClick={() => handleRefine('high_accuracy')}
+                    disabled={clips.length === 0 || isRefining}
+                    className="hairline-border inline-flex items-center gap-1.5 rounded-[4px] bg-[#f1faee] px-4 py-2.5 text-xs font-medium text-[#1a2332] hover:bg-[#a8dadc]/30 disabled:opacity-50"
+                  >
+                    <Wand2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{t('studio.retranscribeHighAccuracyBtn')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="polish-live-preview-btn"
+                    onClick={() => handleRefine('live_preview')}
+                    disabled={clips.length === 0 || isRefining}
+                    className="inline-flex items-center gap-2 rounded-[4px] bg-[#2d8b8b] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#237171] disabled:opacity-50"
+                  >
+                    <Sparkles className="h-4 w-4" aria-hidden="true" />
+                    <span>
+                      {isRefining
+                        ? refineProgressLabel ?? t('studio.refiningProgress')
+                        : t('studio.polishLivePreviewBtn')}
+                    </span>
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => handleRefine('high_accuracy')}
+                  disabled={clips.length === 0 || isRefining}
+                  className="inline-flex items-center gap-2 rounded-[4px] bg-[#2d8b8b] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#237171] disabled:opacity-50"
+                >
+                  <Sparkles className="h-4 w-4" aria-hidden="true" />
+                  <span>
+                    {isRefining
+                      ? refineProgressLabel ?? t('studio.refiningProgress')
+                      : t('studio.refineBtn')}
+                  </span>
+                </button>
+              )}
             </div>
           </div>
         </section>

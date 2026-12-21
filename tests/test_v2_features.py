@@ -117,6 +117,66 @@ def test_word_level_matcher_long_sentence_incremental_and_cjk() -> None:
     assert c3.current_index == 1
 
 
+def test_matcher_backward_overlap_tail_anchor_skip_recovery_and_interim() -> None:
+    sentences = [
+        "First we welcome everyone back to our studio desk today.",
+        "Second we check our camera framing and lens focus carefully.",
+        "Third we adjust the soft key light forty five degrees.",
+        "Fourth we measure room acoustics before turning on microphones.",
+        "Fifth we test our monitor headphones for background hiss.",
+        "Sixth we configure color balance with a neutral grey card.",
+        "Seventh we rehearse the opening hook with natural pacing.",
+        "Eighth we record a short clapping sync marker for editing.",
+        "Ninth we switch on our backup battery power pack.",
+        "Tenth we review the final teleprompter font size clearly.",
+        "Eleventh we roll the main camera and start recording now.",
+    ]
+    matcher = ForgivingTeleprompterMatcher(sentences, language="en")
+    assert matcher.lookahead_window == 5
+
+    # 1. Backward overlap tolerance: speaking tokens overlapping behind cursor still matches
+    c1 = matcher.process_transcript("welcome everyone back to our studio desk today")
+    assert c1.off_script is False
+    assert c1.current_index == 1
+    cursor_after_s0 = matcher.token_cursor
+
+    # Minor overlap behind cursor (last 4 words of s0 + start of s1) matches & moves strictly forward
+    c2 = matcher.process_transcript("our studio desk today second we check our camera")
+    assert c2.off_script is False
+    assert matcher.token_cursor > cursor_after_s0
+
+    # 2. Trailing-tail window scoring for long cumulative chunk (> 8 tokens)
+    long_cumulative = (
+        "uh yeah earlier blah random extra filler words before "
+        "check our camera framing and lens focus carefully"
+    )
+    c_tail = matcher.process_transcript(long_cumulative)
+    assert c_tail.off_script is False
+    assert c_tail.current_index >= 2
+
+    # 3. Interim safety: tentative hypothesis does NOT pollute _recent_tokens or lock _token_cursor
+    cursor_before_interim = matcher.token_cursor
+    recent_before_interim = list(matcher._recent_tokens)
+    c_interim = matcher.process_transcript(
+        "measure room acoustics before turning on microphones",
+        is_final=False,
+    )
+    assert c_interim.off_script is False
+    assert matcher.token_cursor == cursor_before_interim
+    assert list(matcher._recent_tokens) == recent_before_interim
+
+    # 4. Adaptive skip recovery (+12 scan) after 2 consecutive final misses
+    far_matcher = ForgivingTeleprompterMatcher(sentences, language="en")
+    miss1 = far_matcher.process_transcript("roll the main camera and start recording now")
+    assert miss1.off_script is True
+    assert far_matcher.current_index == 0
+    # Second consecutive final miss triggers wider +12 forward scan (threshold >= 0.62)
+    rec = far_matcher.process_transcript("roll the main camera and start recording now")
+    assert rec.off_script is False
+    assert rec.current_index == 10
+    assert far_matcher._consecutive_misses == 0
+
+
 def test_gemini_live_config_and_helpers() -> None:
     assert config.GEMINI_LIVE_MODEL == "gemini-transcribe-live-1"
     assert config.AVAILABLE_GEMINI_MODELS["teleprompter"] == [
@@ -196,6 +256,10 @@ def test_ws_teleprompter_cloud_live_session_fallback_latching(
             notice = ws.receive_json()
             assert notice["type"] == "notice"
             assert notice["code"] == "cloud_fallback_local"
+
+            status = ws.receive_json()
+            assert status["type"] == "status"
+            assert status["engine"] == "local-whisper-tiny"
 
             init_cue = ws.receive_json()
             assert init_cue["type"] == "cue"

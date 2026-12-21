@@ -200,7 +200,25 @@
     "chunkProgress": "Chunk {current}/{total}",
     "segmentProgress": "Segment {current}/{total}",
     "cachedChunkTag": "cached",
-    "unsavedChangesBadge": "Edits preserved"
+    "unsavedChangesBadge": "Edits preserved",
+    "livePreviewToggleLabel": "Live Preview",
+    "livePreviewToggleHint": "Show words while recording (full audio still saves independently)",
+    "livePreviewHeading": "Live Speech Preview",
+    "livePreviewWarming": "Warming up live preview...",
+    "livePreviewListening": "Listening for speech...",
+    "livePreviewFinalizing": "Finalizing live preview...",
+    "livePreviewEngineLocal": "Local Whisper Tiny",
+    "livePreviewEngineGemini": "Gemini Live",
+    "livePreviewUnavailable": "Live preview unavailable (audio is still recording safely)",
+    "livePreviewRestartRequired": "Restart the VoiceNoteTaker server (./stop.sh && ./start.sh) to enable Live Preview. Full audio is still recording safely.",
+    "liveFallbackDefault": "Cloud live preview unavailable — switched this recording to local whisper-tiny.",
+    "livePreviewSpeechActive": "Speech",
+    "clipTranscriptLabel": "Live Preview",
+    "editTranscriptBtn": "Edit preview",
+    "saveTranscriptBtn": "Save",
+    "cancelTranscriptBtn": "Cancel",
+    "polishLivePreviewBtn": "Polish Live Preview",
+    "retranscribeHighAccuracyBtn": "Re-Transcribe & Polish (High Accuracy)"
   },
   "noteDetail": {
     "backToHome": "Back to Dashboard",
@@ -300,7 +318,14 @@
     "modeWhisperPcm": "Whisper PCM",
     "heardPrefix": "Heard",
     "webSpeechFallbackNotice": "Browser Speech API unavailable or blocked — switched to Whisper PCM.",
-    "cloudFallbackNotice": "Cloud live tracking unavailable — switched to local whisper-tiny."
+    "cloudFallbackNotice": "Cloud live tracking unavailable — switched to local whisper-tiny.",
+    "engineLocalWhisper": "Local Whisper Tiny",
+    "engineGeminiLive": "Gemini Live",
+    "engineWebSpeech": "Browser Speech API",
+    "warmingUp": "Warming up live tracker...",
+    "wsError": "Live tracking connection failed — use keyboard/click controls or retry.",
+    "micDenied": "Microphone access denied or unavailable — use keyboard/click controls.",
+    "speechDetected": "Speech detected"
   },
   "askWiki": {
     "title": "Ask Wiki & Content Remixing Studio",

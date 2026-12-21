@@ -200,7 +200,25 @@
     "chunkProgress": "チャンク {current}/{total}",
     "segmentProgress": "区間 {current}/{total}",
     "cachedChunkTag": "キャッシュ済み",
-    "unsavedChangesBadge": "編集内容を保持中"
+    "unsavedChangesBadge": "編集内容を保持中",
+    "livePreviewToggleLabel": "ライブプレビュー",
+    "livePreviewToggleHint": "録音中にリアルタイムで文字を表示します（音声ファイルは独立して保存されます）",
+    "livePreviewHeading": "ライブ音声プレビュー",
+    "livePreviewWarming": "ライブプレビューを準備中...",
+    "livePreviewListening": "音声を待機中...",
+    "livePreviewFinalizing": "ライブプレビューを確定中...",
+    "livePreviewEngineLocal": "ローカル Whisper Tiny",
+    "livePreviewEngineGemini": "Gemini Live",
+    "livePreviewUnavailable": "ライブプレビューを利用できません（音声録音は安全に継続中）",
+    "livePreviewRestartRequired": "ライブプレビューを有効にするには VoiceNoteTaker サーバーを再起動してください（./stop.sh && ./start.sh）。音声録音は安全に継続中です。",
+    "liveFallbackDefault": "クラウドのライブプレビューに接続できないため、この録音はローカル whisper-tiny へ切り替えました。",
+    "livePreviewSpeechActive": "発話中",
+    "clipTranscriptLabel": "ライブプレビュー",
+    "editTranscriptBtn": "プレビューを編集",
+    "saveTranscriptBtn": "保存",
+    "cancelTranscriptBtn": "キャンセル",
+    "polishLivePreviewBtn": "ライブプレビューを整文",
+    "retranscribeHighAccuracyBtn": "高精度で再文字起こし＆整文"
   },
   "noteDetail": {
     "backToHome": "ダッシュボードへ戻る",
@@ -300,7 +318,14 @@
     "modeWhisperPcm": "Whisper PCM",
     "heardPrefix": "認識",
     "webSpeechFallbackNotice": "ブラウザのSpeech APIが利用できないためWhisper PCMへ切り替えました。",
-    "cloudFallbackNotice": "クラウド即時追従に接続できないためローカルwhisper-tinyへ切り替えました。"
+    "cloudFallbackNotice": "クラウド即時追従に接続できないためローカルwhisper-tinyへ切り替えました。",
+    "engineLocalWhisper": "ローカル Whisper Tiny",
+    "engineGeminiLive": "Gemini Live",
+    "engineWebSpeech": "ブラウザ Speech API",
+    "warmingUp": "ライブ追従エンジンを起動中...",
+    "wsError": "ライブ追従の接続に失敗しました。キーボード／クリック操作を使うか再試行してください。",
+    "micDenied": "マイクへのアクセスが拒否されたか利用できません。キーボード／クリック操作を使ってください。",
+    "speechDetected": "音声を検出中"
   },
   "askWiki": {
     "title": "Ask Wiki ＆ コンテンツ・リミックス",

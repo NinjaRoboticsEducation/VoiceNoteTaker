@@ -182,10 +182,13 @@ async def test_fastapi_endpoints_ask_wiki_and_teleprompter_ws(
             )
             init_cue = ws.receive_json()
             assert init_cue["next_index"] == 1
+            init_status = ws.receive_json()
+            assert init_status["type"] == "status"
 
             ws.send_json({"type": "transcript", "text": "line on camera"})
             next_cue = ws.receive_json()
             assert next_cue["current_index"] == 1
+            assert next_cue["is_final"] is True
 
             ws.send_json({"type": "jump", "index": 0})
             jumped = ws.receive_json()
@@ -274,10 +277,13 @@ async def test_teleprompter_engine_wav_passthrough_and_invalid_fragment_guard(
             init_cue = ws.receive_json()
             assert init_cue["current_index"] == 0
             assert init_cue["next_index"] == 1
+            init_status = ws.receive_json()
+            assert init_status["type"] == "status"
 
             ws.send_bytes(valid_wav)
             cue = ws.receive_json()
             assert cue["type"] == "cue"
             assert cue["current_index"] == 1
             assert cue["next_index"] == 1
+            assert cue["is_final"] is True
             ws.send_json({"type": "stop"})

@@ -237,6 +237,9 @@ async def _invoke_transcribe(
     return await transcribe_audio_file(audio_path, language, router, **kwargs)
 
 
+VALID_TRANSCRIPTION_SOURCES = ("high_accuracy", "live_preview")
+
+
 def build_polishing_workflow(
     router: HybridModelRouter,
     wiki_service: PersonalWikiService,
@@ -246,6 +249,7 @@ def build_polishing_workflow(
     resolve_cleanup_model: bool = True,
     resolve_structure_model: bool = True,
     provider_override: str | None = None,
+    transcription_source: str = "high_accuracy",
     progress_emitter: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
     checkpoint_emitter: CheckpointCallback | None = None,
 ) -> Workflow:
@@ -254,6 +258,11 @@ def build_polishing_workflow(
     Supports lazy per-step model resolution so Stage 1 Local / Stage 2 Cloud never crashes
     when the unused stage's provider key is missing.
     """
+    if transcription_source not in VALID_TRANSCRIPTION_SOURCES:
+        raise ValueError(
+            f"Unsupported transcription_source '{transcription_source}'. "
+            f"Expected one of {VALID_TRANSCRIPTION_SOURCES}."
+        )
 
     async def _emit_progress(ctx: Context, payload: dict[str, Any]) -> None:
         if progress_emitter is None:
@@ -331,6 +340,7 @@ def build_polishing_workflow(
                     "filename": str(clip.get("filename") or clip_path.name),
                     "path": str(clip_path),
                     "size_bytes": size_bytes,
+                    "live_transcript": str(clip.get("live_transcript") or ""),
                 }
             )
             verified_paths.append(str(clip_path))
@@ -367,13 +377,39 @@ def build_polishing_workflow(
 
         lang = str(ctx.state.get("speaking_language") or "en")
         chunk_cache: dict[str, str] = dict(ctx.state.get("chunk_transcripts") or {})
+        effective_source = transcription_source
 
         if clips_meta:
-            # Expand every clip into <=180s chunks upfront so progress counts are accurate.
+            # Dual-path: in live_preview mode reuse normalized live_transcript per clip and run
+            # chunked batch STT only for clips missing a live transcript.
+            clip_parts_map: dict[str, list[str]] = {}
+            clip_order: list[str] = []
             plan: list[tuple[dict[str, Any], Any]] = []
             all_chunks_for_cleanup: list[Any] = []
+            reused_live_count = 0
             try:
                 for clip in clips_meta:
+                    clip_id = str(clip["clip_id"])
+                    clip_order.append(clip_id)
+                    clip_parts_map[clip_id] = []
+                    live_text = str(clip.get("live_transcript") or "").strip()
+                    if effective_source == "live_preview" and live_text:
+                        normalized_live = normalize_chinese_script(live_text, lang).strip()
+                        if normalized_live:
+                            clip_parts_map[clip_id].append(normalized_live)
+                            reused_live_count += 1
+                            await _emit_progress(
+                                ctx,
+                                {
+                                    "stage": "transcribing",
+                                    "pct": 12 + int((reused_live_count / max(1, len(clips_meta))) * 46),
+                                    "cached": True,
+                                    "reused_live": True,
+                                    "message": f"Reusing live preview transcript ({clip['filename']})...",
+                                },
+                            )
+                            continue
+
                     clip_path = Path(str(clip["path"]))
                     chunks = split_audio_into_chunks(clip_path, max_chunk_seconds=180.0)
                     all_chunks_for_cleanup.extend(chunks)
@@ -381,18 +417,12 @@ def build_polishing_workflow(
                         plan.append((clip, ch))
 
                 total_chunks = len(plan)
-                clip_parts_map: dict[str, list[str]] = {}
-                clip_order: list[str] = []
 
                 async def _notice_proxy(payload: dict[str, Any]) -> None:
                     await _emit_notice(ctx, payload)
 
                 for flat_idx, (clip, ch) in enumerate(plan):
                     clip_id = str(clip["clip_id"])
-                    if clip_id not in clip_parts_map:
-                        clip_parts_map[clip_id] = []
-                        clip_order.append(clip_id)
-
                     size_bytes = int(clip.get("size_bytes") or 0)
                     cache_key = f"{clip_id}:{ch.index}:{size_bytes}"
                     pct = 12 + int((flat_idx / max(1, total_chunks)) * 46)
@@ -1003,6 +1033,7 @@ class PolishingWorkflowService:
         resolve_cleanup_model: bool = True,
         resolve_structure_model: bool = True,
         provider_override: str | None = None,
+        transcription_source: str = "high_accuracy",
     ) -> Runner:
         workflow = build_polishing_workflow(
             self.router,
@@ -1012,6 +1043,7 @@ class PolishingWorkflowService:
             resolve_cleanup_model=resolve_cleanup_model,
             resolve_structure_model=resolve_structure_model,
             provider_override=provider_override,
+            transcription_source=transcription_source,
             progress_emitter=self._dispatch_progress,
             checkpoint_emitter=self._checkpoint_session_state,
         )
@@ -1072,6 +1104,7 @@ class PolishingWorkflowService:
                 "order": int(c.get("order", idx)),
                 "duration_seconds": float(c.get("duration_seconds", 0.0)),
                 "size_bytes": int(c.get("size_bytes", 0)),
+                "live_transcript": str(c.get("live_transcript") or ""),
             }
             for idx, c in enumerate(draft.get("clips") or [])
         ]
@@ -1207,7 +1240,28 @@ class PolishingWorkflowService:
         draft = dict(state.get("draft") or {})
         clips = list(draft.get("clips") or [])
         clip_info["order"] = len(clips)
+        clip_info["live_transcript"] = str(clip_info.get("live_transcript") or "").strip()
         clips.append(clip_info)
+        draft["clips"] = clips
+        draft["updated_at"] = _utc_now()
+        new_state = await self._set_session_state(draft_id, {"draft": draft})
+        return self._serialize_draft(new_state)
+
+    async def update_clip_live_transcript(
+        self, draft_id: str, clip_id: str, live_transcript: str
+    ) -> dict[str, Any]:
+        """Updates the stored Pass-1 live preview transcript for a single draft clip."""
+        state = await self.get_raw_draft_state(draft_id)
+        draft = dict(state.get("draft") or {})
+        clips = [dict(c) for c in (draft.get("clips") or [])]
+        found = False
+        for clip in clips:
+            if clip.get("clip_id") == clip_id:
+                clip["live_transcript"] = (live_transcript or "").strip()
+                found = True
+                break
+        if not found:
+            raise FileNotFoundError(f"Clip '{clip_id}' not found.")
         draft["clips"] = clips
         draft["updated_at"] = _utc_now()
         new_state = await self._set_session_state(draft_id, {"draft": draft})
@@ -1273,9 +1327,15 @@ class PolishingWorkflowService:
         *,
         speaking_language: str | None = None,
         provider_override: str | None = None,
+        transcription_source: str = "high_accuracy",
         progress_cb: ProgressCallback | None = None,
     ) -> dict[str, Any]:
         """Runs ADK Workflow Stage 1: prepare_clips -> transcribe_clips -> cleanup_segments -> RequestInput #1."""
+        if transcription_source not in VALID_TRANSCRIPTION_SOURCES:
+            raise ValueError(
+                f"Unsupported transcription_source '{transcription_source}'. "
+                f"Expected one of {VALID_TRANSCRIPTION_SOURCES}."
+            )
         if speaking_language:
             await self.update_draft(draft_id, {"speaking_language": speaking_language})
 
@@ -1311,6 +1371,7 @@ class PolishingWorkflowService:
             resolve_cleanup_model=True,
             resolve_structure_model=False,
             provider_override=provider_override,
+            transcription_source=transcription_source,
         )
         invocation_id: str | None = None
         interrupt_id: str | None = None

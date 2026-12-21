@@ -200,7 +200,25 @@
     "chunkProgress": "分段 {current}/{total}",
     "segmentProgress": "區段 {current}/{total}",
     "cachedChunkTag": "已快取",
-    "unsavedChangesBadge": "已保留編輯"
+    "unsavedChangesBadge": "已保留編輯",
+    "livePreviewToggleLabel": "即時預覽",
+    "livePreviewToggleHint": "錄音時同步顯示辨識文字（完整音訊仍會獨立安全儲存）",
+    "livePreviewHeading": "即時語音預覽",
+    "livePreviewWarming": "正在暖機啟動即時預覽...",
+    "livePreviewListening": "正在等待語音輸入...",
+    "livePreviewFinalizing": "正在完成即時預覽文字...",
+    "livePreviewEngineLocal": "本地 Whisper Tiny",
+    "livePreviewEngineGemini": "Gemini Live",
+    "livePreviewUnavailable": "即時預覽暫時無法使用（音訊仍安全錄製中）",
+    "livePreviewRestartRequired": "請重新啟動 VoiceNoteTaker 伺服器（./stop.sh && ./start.sh）以啟用即時預覽。完整音訊仍安全錄製中。",
+    "liveFallbackDefault": "雲端即時預覽無法使用，本次錄音已自動切換至本地 whisper-tiny。",
+    "livePreviewSpeechActive": "偵測到語音",
+    "clipTranscriptLabel": "即時預覽",
+    "editTranscriptBtn": "編輯預覽",
+    "saveTranscriptBtn": "儲存",
+    "cancelTranscriptBtn": "取消",
+    "polishLivePreviewBtn": "潤飾即時預覽",
+    "retranscribeHighAccuracyBtn": "重新轉錄並潤飾（高精度）"
   },
   "noteDetail": {
     "backToHome": "返回總覽",
@@ -300,7 +318,14 @@
     "modeWhisperPcm": "Whisper PCM",
     "heardPrefix": "聽到",
     "webSpeechFallbackNotice": "瀏覽器 Speech API 無法使用或被封鎖 — 已切換至 Whisper PCM。",
-    "cloudFallbackNotice": "雲端即時追蹤無法使用 — 已切換至本地 whisper-tiny。"
+    "cloudFallbackNotice": "雲端即時追蹤無法使用 — 已切換至本地 whisper-tiny。",
+    "engineLocalWhisper": "本地 Whisper Tiny",
+    "engineGeminiLive": "Gemini Live",
+    "engineWebSpeech": "瀏覽器 Speech API",
+    "warmingUp": "正在啟動即時追蹤引擎...",
+    "wsError": "即時追蹤連線失敗 — 請使用鍵盤／點擊控制或重試。",
+    "micDenied": "麥克風權限被拒絕或無法使用 — 請改用鍵盤／點擊控制。",
+    "speechDetected": "偵測到語音"
   },
   "askWiki": {
     "title": "Ask Wiki 與內容混編工作室",

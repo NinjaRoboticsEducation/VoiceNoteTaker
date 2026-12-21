@@ -35,9 +35,9 @@ from .agents.polishing_workflow import PolishingWorkflowService
 from .agents.wiki_agent import WikiAgentService
 from .audio.clips import save_uploaded_clip
 from .models.downloader import ModelDownloadManager
-from .models.router import HybridModelRouter, LocalNetworkViolationError
+from .models.router import HybridModelRouter, LocalNetworkViolationError, RouteDecision
 from .models.server_manager import LocalServerManager
-from .teleprompter.engine import GeminiLiveTeleprompterSession, TeleprompterEngine
+from .teleprompter.engine import GeminiLiveSession, TeleprompterEngine
 from .teleprompter.matcher import ForgivingTeleprompterMatcher, split_script_sentences
 from .templates_store import (
     create_template,
@@ -109,9 +109,14 @@ class ReorderClipsRequest(BaseModel):
     clip_ids: list[str]
 
 
+class UpdateClipRequest(BaseModel):
+    live_transcript: str
+
+
 class RefineDraftRequest(BaseModel):
     speaking_language: str | None = None
     provider_override: str | None = None
+    transcription_source: str = "high_accuracy"
 
 
 class StructureDraftRequest(BaseModel):
@@ -346,7 +351,7 @@ def create_app(
     async def lifespan(_app: FastAPI):
         active_wiki.ensure_initialized()
         yield
-        active_teleprompter.stop_whisper_tiny()
+        active_teleprompter.stop_whisper_tiny(force=True)
 
     app = FastAPI(
         title="VoiceNoteTaker",
@@ -385,6 +390,7 @@ def create_app(
                 "status": "running" if tp_running else "stopped",
                 "url": active_router.teleprompter_whisper_url,
             },
+            "studio_live_ws": True,
             "cloud": config.get_gemini_key_status(),
             "hardware": config.detect_hardware(),
         }
@@ -430,7 +436,7 @@ def create_app(
         async def _deferred_shutdown() -> None:
             await asyncio.sleep(0.35)
             try:
-                active_teleprompter.stop_whisper_tiny()
+                active_teleprompter.stop_whisper_tiny(force=True)
             except Exception as exc:
                 logger.warning("Failed to stop whisper_tiny during shutdown: %s", exc)
             try:
@@ -584,6 +590,7 @@ def create_app(
         draft_id: str,
         file: UploadFile = File(...),
         duration_seconds: float | None = Form(default=None),
+        live_transcript: str | None = Form(default=None),
     ) -> dict[str, Any]:
         try:
             await active_polishing.get_draft(draft_id)
@@ -594,7 +601,22 @@ def create_app(
                 file.filename or "clip.webm",
                 duration_hint=duration_seconds,
             )
+            if live_transcript is not None:
+                clip_info["live_transcript"] = live_transcript.strip()
             return await active_polishing.add_clip(draft_id, clip_info)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.patch("/api/drafts/{draft_id}/clips/{clip_id}")
+    async def patch_clip_live_transcript(
+        draft_id: str, clip_id: str, req: UpdateClipRequest
+    ) -> dict[str, Any]:
+        try:
+            return await active_polishing.update_clip_live_transcript(
+                draft_id, clip_id, req.live_transcript
+            )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -628,11 +650,18 @@ def create_app(
     async def post_refine_draft(
         draft_id: str, req: RefineDraftRequest | None = None
     ) -> dict[str, Any]:
+        transcription_source = req.transcription_source if req else "high_accuracy"
+        if transcription_source not in {"high_accuracy", "live_preview"}:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid transcription_source. Expected 'high_accuracy' or 'live_preview'.",
+            )
         try:
             return await active_polishing.refine(
                 draft_id,
                 speaking_language=req.speaking_language if req else None,
                 provider_override=req.provider_override if req else None,
+                transcription_source=transcription_source,
             )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -647,6 +676,12 @@ def create_app(
     ) -> StreamingResponse:
         lang = req.speaking_language if req else None
         provider_override = req.provider_override if req else None
+        transcription_source = req.transcription_source if req else "high_accuracy"
+        if transcription_source not in {"high_accuracy", "live_preview"}:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid transcription_source. Expected 'high_accuracy' or 'live_preview'.",
+            )
         return StreamingResponse(
             _stream_workflow_step(
                 initial_stage="preparing",
@@ -655,6 +690,7 @@ def create_app(
                     draft_id,
                     speaking_language=lang,
                     provider_override=provider_override,
+                    transcription_source=transcription_source,
                     progress_cb=cb,
                 ),
                 text_field="stage1_cleaned_draft",
@@ -1080,6 +1116,378 @@ def create_app(
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
+    # --- Shared Live Audio Helpers (Studio Live Preview + Teleprompter) ---
+
+    def _put_drop_oldest(queue: asyncio.Queue[bytes], item: bytes) -> bool:
+        """Enqueues a live audio chunk without blocking, dropping the oldest stale chunk if full."""
+        dropped = False
+        while queue.full():
+            try:
+                queue.get_nowait()
+                queue.task_done()
+                dropped = True
+            except asyncio.QueueEmpty:
+                break
+        queue.put_nowait(item)
+        return dropped
+
+    def _resolve_live_route(
+        provider_override: str | None,
+    ) -> tuple[RouteDecision, str | None]:
+        """Resolves live transcription route while strictly blocking cloud in Local Mode."""
+        settings = config.load_settings(include_model_status=False)
+        ai_mode = str(settings.get("ai_mode") or "local").strip().lower()
+        override = (provider_override or "").strip().lower() or None
+        if override == "local":
+            return active_router.resolve_route("teleprompter", provider_override="local"), None
+        if ai_mode == "local":
+            privacy_err = (
+                "Cloud live transcription is blocked while AI Mode is set to Local. "
+                "Staying strictly local."
+                if override == "gemini"
+                else None
+            )
+            return active_router.resolve_route("teleprompter", provider_override="local"), privacy_err
+        return active_router.resolve_route("teleprompter", provider_override=override), None
+
+    # --- Studio Live Speech Preview ---
+
+    @app.websocket("/ws/studio/live-transcribe")
+    async def ws_studio_live_transcribe(websocket: WebSocket) -> None:
+        await websocket.accept()
+        consumer_id = f"studio:{uuid.uuid4().hex[:8]}"
+        language = "en"
+        cloud_session: GeminiLiveSession | None = None
+        fallback_latched = False
+        active_engine = "local-whisper-tiny"
+        send_lock = asyncio.Lock()
+        ws_closed = False
+        local_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=3)
+        worker_task: asyncio.Task[None] | None = None
+        segment_counter = 0
+        current_cloud_seg_id: str | None = None
+
+        async def _safe_send(payload: dict[str, Any]) -> None:
+            if ws_closed:
+                return
+            async with send_lock:
+                if not ws_closed:
+                    await websocket.send_json(payload)
+
+        def _next_segment_id() -> str:
+            nonlocal segment_counter
+            segment_counter += 1
+            return f"seg-{segment_counter:04d}"
+
+        async def _local_worker() -> None:
+            while not ws_closed:
+                try:
+                    raw_audio = await local_queue.get()
+                except asyncio.CancelledError:
+                    return
+                try:
+                    text = await active_teleprompter.transcribe_local_chunk(
+                        raw_audio,
+                        language,
+                        "",
+                        allow_fallback_when_cloud=fallback_latched,
+                        filter_hallucinations=True,
+                    )
+                    if text and text.strip():
+                        await _safe_send(
+                            {
+                                "type": "transcript",
+                                "segment_id": _next_segment_id(),
+                                "text": text.strip(),
+                                "is_final": True,
+                                "engine": "local-whisper-tiny",
+                            }
+                        )
+                except asyncio.CancelledError:
+                    return
+                except Exception as exc:
+                    logger.warning("Studio live local chunk error: %s", exc)
+                finally:
+                    local_queue.task_done()
+
+        def _ensure_local_worker() -> None:
+            nonlocal worker_task
+            if worker_task is None or worker_task.done():
+                worker_task = asyncio.create_task(_local_worker())
+
+        async def _latch_cloud_fallback(exc: Exception) -> None:
+            nonlocal fallback_latched, active_engine, cloud_session, current_cloud_seg_id
+            if fallback_latched:
+                return
+            fallback_latched = True
+            active_engine = "local-whisper-tiny"
+            current_cloud_seg_id = None
+            old_session = cloud_session
+            cloud_session = None
+            if old_session is not None:
+                try:
+                    await old_session.close()
+                except Exception:
+                    pass
+            logger.warning(
+                "Gemini Live studio preview failed (%s); latching session to local whisper-tiny.",
+                exc,
+            )
+            acquired = await asyncio.to_thread(
+                active_teleprompter.acquire_whisper_tiny,
+                consumer_id,
+                allow_fallback_when_cloud=True,
+            )
+            _ensure_local_worker()
+            await _safe_send(
+                {
+                    "type": "notice",
+                    "code": "cloud_fallback_local",
+                    "message": (
+                        f"Gemini Live unavailable ({exc}); switched this session to local whisper-tiny."
+                    ),
+                }
+            )
+            await _safe_send(
+                {
+                    "type": "status",
+                    "engine": "local-whisper-tiny",
+                    "state": "ready" if acquired else "unavailable",
+                }
+            )
+
+        async def _on_cloud_transcript(text: str, is_final: bool) -> None:
+            nonlocal current_cloud_seg_id
+            if fallback_latched or not text.strip():
+                return
+            if is_final:
+                seg_id = current_cloud_seg_id or _next_segment_id()
+                current_cloud_seg_id = None
+                await _safe_send(
+                    {
+                        "type": "transcript",
+                        "segment_id": seg_id,
+                        "text": text.strip(),
+                        "is_final": True,
+                        "engine": "gemini-live",
+                    }
+                )
+            else:
+                if current_cloud_seg_id is None:
+                    current_cloud_seg_id = _next_segment_id()
+                await _safe_send(
+                    {
+                        "type": "transcript",
+                        "segment_id": current_cloud_seg_id,
+                        "text": text.strip(),
+                        "is_final": False,
+                        "engine": "gemini-live",
+                    }
+                )
+
+        async def _on_cloud_error(exc: Exception) -> None:
+            settings = config.load_settings(include_model_status=False)
+            if bool(settings.get("auto_fallback_to_local", True)):
+                await _latch_cloud_fallback(exc)
+            else:
+                await _safe_send(
+                    {
+                        "type": "error",
+                        "code": "cloud_error",
+                        "message": f"Gemini Live session error: {exc}",
+                    }
+                )
+                await _safe_send(
+                    {
+                        "type": "status",
+                        "engine": "gemini-live",
+                        "state": "error",
+                    }
+                )
+
+        try:
+            while True:
+                message = await websocket.receive()
+                if message.get("type") == "websocket.disconnect":
+                    break
+                if message.get("text") is not None:
+                    data = json.loads(message["text"])
+                    msg_type = data.get("type")
+                    if msg_type == "init":
+                        if cloud_session is not None:
+                            await cloud_session.close()
+                            cloud_session = None
+                        fallback_latched = False
+                        current_cloud_seg_id = None
+                        segment_counter = 0
+                        language = str(data.get("language") or data.get("speaking_language") or "en")
+                        raw_override = data.get("provider_override")
+                        provider_override = str(raw_override) if raw_override else None
+                        try:
+                            route, privacy_err = _resolve_live_route(provider_override)
+                        except ValueError as exc:
+                            await _safe_send(
+                                {
+                                    "type": "error",
+                                    "code": "invalid_provider",
+                                    "message": str(exc),
+                                }
+                            )
+                            continue
+                        if privacy_err is not None:
+                            await _safe_send(
+                                {
+                                    "type": "error",
+                                    "code": "privacy_lock",
+                                    "message": privacy_err,
+                                }
+                            )
+
+                        settings = config.load_settings(include_model_status=False)
+                        auto_fallback = bool(settings.get("auto_fallback_to_local", True))
+
+                        if route.provider == "local":
+                            active_engine = "local-whisper-tiny"
+                            if not active_teleprompter.is_whisper_tiny_running():
+                                await _safe_send(
+                                    {
+                                        "type": "status",
+                                        "engine": active_engine,
+                                        "state": "warming_up",
+                                    }
+                                )
+                            acquired = await asyncio.to_thread(
+                                active_teleprompter.acquire_whisper_tiny,
+                                consumer_id,
+                                allow_fallback_when_cloud=True,
+                            )
+                            _ensure_local_worker()
+                            await _safe_send(
+                                {
+                                    "type": "status",
+                                    "engine": active_engine,
+                                    "state": "ready" if acquired else "unavailable",
+                                }
+                            )
+                        else:
+                            active_engine = "gemini-live"
+                            await _safe_send(
+                                {
+                                    "type": "status",
+                                    "engine": active_engine,
+                                    "state": "connecting",
+                                }
+                            )
+                            try:
+                                session = active_teleprompter.create_cloud_live_session(
+                                    model=route.model,
+                                    language=language,
+                                    on_transcript=_on_cloud_transcript,
+                                    on_error=_on_cloud_error,
+                                )
+                                await session.connect()
+                                cloud_session = session
+                                await _safe_send(
+                                    {
+                                        "type": "status",
+                                        "engine": active_engine,
+                                        "state": "ready",
+                                    }
+                                )
+                            except Exception as exc:
+                                if auto_fallback:
+                                    await _latch_cloud_fallback(exc)
+                                else:
+                                    await _safe_send(
+                                        {
+                                            "type": "error",
+                                            "code": "cloud_error",
+                                            "message": f"Gemini Live failed to connect: {exc}",
+                                        }
+                                    )
+                                    await _safe_send(
+                                        {
+                                            "type": "status",
+                                            "engine": active_engine,
+                                            "state": "error",
+                                        }
+                                    )
+                    elif msg_type == "flush":
+                        if cloud_session is not None and not fallback_latched:
+                            try:
+                                await asyncio.wait_for(
+                                    cloud_session.flush_audio_stream(), timeout=1.5
+                                )
+                            except Exception as exc:
+                                settings = config.load_settings(include_model_status=False)
+                                if bool(settings.get("auto_fallback_to_local", True)):
+                                    await _latch_cloud_fallback(exc)
+                                else:
+                                    await _safe_send(
+                                        {
+                                            "type": "error",
+                                            "code": "cloud_error",
+                                            "message": f"Gemini Live flush failed: {exc}",
+                                        }
+                                    )
+                        elif worker_task is not None and not worker_task.done():
+                            try:
+                                await asyncio.wait_for(local_queue.join(), timeout=1.5)
+                            except TimeoutError:
+                                pass
+                        await _safe_send({"type": "flushed"})
+                    elif msg_type == "stop":
+                        break
+                elif message.get("bytes") is not None:
+                    raw_audio: bytes = message["bytes"]
+                    if cloud_session is not None and not fallback_latched:
+                        if cloud_session.failed:
+                            settings = config.load_settings(include_model_status=False)
+                            if bool(settings.get("auto_fallback_to_local", True)):
+                                await _latch_cloud_fallback(
+                                    cloud_session.last_error
+                                    or RuntimeError("Gemini Live disconnected")
+                                )
+                            else:
+                                continue
+                        else:
+                            try:
+                                await cloud_session.send_wav_chunk(raw_audio)
+                                continue
+                            except Exception as exc:
+                                settings = config.load_settings(include_model_status=False)
+                                if bool(settings.get("auto_fallback_to_local", True)):
+                                    await _latch_cloud_fallback(exc)
+                                else:
+                                    await _safe_send(
+                                        {
+                                            "type": "error",
+                                            "code": "cloud_error",
+                                            "message": f"Gemini Live send failed: {exc}",
+                                        }
+                                    )
+                                    continue
+
+                    if active_engine == "local-whisper-tiny" or fallback_latched:
+                        _ensure_local_worker()
+                        _put_drop_oldest(local_queue, raw_audio)
+        except WebSocketDisconnect:
+            pass
+        finally:
+            ws_closed = True
+            if worker_task is not None and not worker_task.done():
+                worker_task.cancel()
+                try:
+                    await worker_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            if cloud_session is not None:
+                try:
+                    await cloud_session.close()
+                except Exception:
+                    pass
+            active_teleprompter.release_whisper_tiny(consumer_id)
+
     # --- Forgiving Teleprompter ---
 
     @app.post("/api/teleprompter/prepare")
@@ -1089,7 +1497,7 @@ def create_app(
         tiny_running = False
         engine_name = "manual-fallback"
         if route.provider == "local":
-            tiny_running = active_teleprompter.start_whisper_tiny()
+            tiny_running = active_teleprompter.acquire_whisper_tiny("teleprompter:prepare")
             if tiny_running:
                 engine_name = "local-whisper-tiny"
         elif config.is_gemini_configured():
@@ -1104,19 +1512,22 @@ def create_app(
 
     @app.post("/api/teleprompter/stop")
     async def post_teleprompter_stop() -> dict[str, bool]:
-        active_teleprompter.stop_whisper_tiny()
-        return {"stopped": True}
+        stopped = active_teleprompter.release_whisper_tiny("teleprompter:prepare")
+        return {"stopped": stopped}
 
     @app.websocket("/ws/teleprompter")
     async def ws_teleprompter(websocket: WebSocket) -> None:
         await websocket.accept()
+        consumer_id = f"teleprompter:{uuid.uuid4().hex[:8]}"
         matcher: ForgivingTeleprompterMatcher | None = None
         language = "en"
-        cloud_session: GeminiLiveTeleprompterSession | None = None
+        cloud_session: GeminiLiveSession | None = None
         fallback_latched = False
         active_engine = "local-whisper-tiny"
         send_lock = asyncio.Lock()
         ws_closed = False
+        local_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=3)
+        worker_task: asyncio.Task[None] | None = None
 
         async def _safe_send(payload: dict[str, Any]) -> None:
             if ws_closed:
@@ -1125,18 +1536,54 @@ def create_app(
                 if not ws_closed:
                     await websocket.send_json(payload)
 
-        async def _process_and_send_cue(transcript: str, engine_label: str) -> None:
+        async def _process_and_send_cue(
+            transcript: str,
+            engine_label: str,
+            *,
+            is_final: bool = True,
+        ) -> None:
             if matcher is None or not transcript.strip():
                 return
-            cue = matcher.process_transcript(transcript)
+            cue = matcher.process_transcript(transcript, is_final=is_final)
             await _safe_send(
                 {
                     "type": "cue",
                     **cue.to_dict(),
+                    "is_final": is_final,
                     "heard_text": transcript.strip(),
                     "tracker_engine": engine_label,
                 }
             )
+
+        async def _local_worker() -> None:
+            while not ws_closed:
+                try:
+                    raw_audio = await local_queue.get()
+                except asyncio.CancelledError:
+                    return
+                try:
+                    if matcher is None:
+                        continue
+                    transcript = await active_teleprompter.transcribe_local_chunk(
+                        raw_audio,
+                        language,
+                        matcher.context_hint(),
+                        allow_fallback_when_cloud=fallback_latched,
+                        filter_hallucinations=True,
+                    )
+                    if transcript:
+                        await _process_and_send_cue(transcript, active_engine, is_final=True)
+                except asyncio.CancelledError:
+                    return
+                except Exception as exc:
+                    logger.warning("Teleprompter live chunk error: %s", exc)
+                finally:
+                    local_queue.task_done()
+
+        def _ensure_local_worker() -> None:
+            nonlocal worker_task
+            if worker_task is None or worker_task.done():
+                worker_task = asyncio.create_task(_local_worker())
 
         async def _latch_cloud_fallback(exc: Exception) -> None:
             nonlocal fallback_latched, active_engine, cloud_session
@@ -1155,11 +1602,12 @@ def create_app(
                 "Gemini Live teleprompter failed (%s); latching session to local whisper-tiny.",
                 exc,
             )
-            if not active_teleprompter.is_whisper_tiny_running():
-                await asyncio.to_thread(
-                    active_teleprompter.start_whisper_tiny,
-                    allow_fallback_when_cloud=True,
-                )
+            acquired = await asyncio.to_thread(
+                active_teleprompter.acquire_whisper_tiny,
+                consumer_id,
+                allow_fallback_when_cloud=True,
+            )
+            _ensure_local_worker()
             await _safe_send(
                 {
                     "type": "notice",
@@ -1169,10 +1617,17 @@ def create_app(
                     ),
                 }
             )
+            await _safe_send(
+                {
+                    "type": "status",
+                    "engine": "local-whisper-tiny",
+                    "state": "ready" if acquired else "unavailable",
+                }
+            )
 
-        async def _on_cloud_transcript(delta_text: str) -> None:
+        async def _on_cloud_transcript(text: str, is_final: bool) -> None:
             if not fallback_latched:
-                await _process_and_send_cue(delta_text, "gemini-live")
+                await _process_and_send_cue(text, "gemini-live", is_final=is_final)
 
         async def _on_cloud_error(exc: Exception) -> None:
             settings = config.load_settings(include_model_status=False)
@@ -1181,9 +1636,16 @@ def create_app(
             else:
                 await _safe_send(
                     {
-                        "type": "notice",
+                        "type": "error",
                         "code": "cloud_error",
                         "message": f"Gemini Live session error: {exc}",
+                    }
+                )
+                await _safe_send(
+                    {
+                        "type": "status",
+                        "engine": "gemini-live",
+                        "state": "error",
                     }
                 )
 
@@ -1211,14 +1673,59 @@ def create_app(
                         matcher = ForgivingTeleprompterMatcher(
                             sentences, language=language, current_index=start_idx
                         )
-                        route = active_router.resolve_route("teleprompter")
+                        raw_override = data.get("provider_override")
+                        provider_override = str(raw_override) if raw_override else None
+                        try:
+                            route, privacy_err = _resolve_live_route(provider_override)
+                        except ValueError as exc:
+                            await _safe_send(
+                                {
+                                    "type": "error",
+                                    "code": "invalid_provider",
+                                    "message": str(exc),
+                                }
+                            )
+                            continue
+                        if privacy_err is not None:
+                            await _safe_send(
+                                {
+                                    "type": "error",
+                                    "code": "privacy_lock",
+                                    "message": privacy_err,
+                                }
+                            )
+
                         settings = config.load_settings(include_model_status=False)
                         auto_fallback = bool(settings.get("auto_fallback_to_local", True))
 
                         if route.provider == "local":
                             active_engine = "local-whisper-tiny"
-                            if not active_teleprompter.is_whisper_tiny_running():
-                                await asyncio.to_thread(active_teleprompter.start_whisper_tiny)
+                            acquired = await asyncio.to_thread(
+                                active_teleprompter.acquire_whisper_tiny,
+                                consumer_id,
+                                allow_fallback_when_cloud=True,
+                            )
+                            _ensure_local_worker()
+                            await _safe_send(
+                                {
+                                    "type": "cue",
+                                    "current_index": matcher.current_index,
+                                    "next_index": matcher.next_index,
+                                    "matched_text": sentences[matcher.current_index] if sentences else "",
+                                    "confidence": 1.0,
+                                    "off_script": False,
+                                    "is_final": True,
+                                    "heard_text": "",
+                                    "tracker_engine": active_engine,
+                                }
+                            )
+                            await _safe_send(
+                                {
+                                    "type": "status",
+                                    "engine": active_engine,
+                                    "state": "ready" if acquired else "unavailable",
+                                }
+                            )
                         else:
                             active_engine = "gemini-live"
                             try:
@@ -1230,62 +1737,132 @@ def create_app(
                                 )
                                 await session.connect()
                                 cloud_session = session
+                                await _safe_send(
+                                    {
+                                        "type": "cue",
+                                        "current_index": matcher.current_index,
+                                        "next_index": matcher.next_index,
+                                        "matched_text": sentences[matcher.current_index] if sentences else "",
+                                        "confidence": 1.0,
+                                        "off_script": False,
+                                        "is_final": True,
+                                        "heard_text": "",
+                                        "tracker_engine": active_engine,
+                                    }
+                                )
+                                await _safe_send(
+                                    {
+                                        "type": "status",
+                                        "engine": active_engine,
+                                        "state": "ready",
+                                    }
+                                )
                             except Exception as exc:
                                 if auto_fallback:
                                     await _latch_cloud_fallback(exc)
+                                    await _safe_send(
+                                        {
+                                            "type": "cue",
+                                            "current_index": matcher.current_index,
+                                            "next_index": matcher.next_index,
+                                            "matched_text": sentences[matcher.current_index] if sentences else "",
+                                            "confidence": 1.0,
+                                            "off_script": False,
+                                            "is_final": True,
+                                            "heard_text": "",
+                                            "tracker_engine": active_engine,
+                                        }
+                                    )
                                 else:
                                     await _safe_send(
                                         {
-                                            "type": "notice",
+                                            "type": "error",
                                             "code": "cloud_error",
                                             "message": f"Gemini Live failed to connect: {exc}",
                                         }
                                     )
-
-                        await _safe_send(
-                            {
-                                "type": "cue",
-                                "current_index": matcher.current_index,
-                                "next_index": matcher.next_index,
-                                "matched_text": sentences[matcher.current_index] if sentences else "",
-                                "confidence": 1.0,
-                                "off_script": False,
-                                "heard_text": "",
-                                "tracker_engine": active_engine,
-                            }
-                        )
+                                    await _safe_send(
+                                        {
+                                            "type": "status",
+                                            "engine": active_engine,
+                                            "state": "error",
+                                        }
+                                    )
+                                    await _safe_send(
+                                        {
+                                            "type": "cue",
+                                            "current_index": matcher.current_index,
+                                            "next_index": matcher.next_index,
+                                            "matched_text": sentences[matcher.current_index] if sentences else "",
+                                            "confidence": 1.0,
+                                            "off_script": False,
+                                            "is_final": True,
+                                            "heard_text": "",
+                                            "tracker_engine": active_engine,
+                                        }
+                                    )
                     elif msg_type == "jump" and matcher is not None:
                         cue = matcher.jump(int(data.get("index") or 0))
                         await _safe_send(
                             {
                                 "type": "cue",
                                 **cue.to_dict(),
+                                "is_final": True,
                                 "heard_text": "",
                                 "tracker_engine": active_engine,
                             }
                         )
                     elif msg_type == "transcript" and matcher is not None:
                         spoken = str(data.get("text") or "")
-                        cue = matcher.process_transcript(spoken)
+                        is_final = bool(data.get("is_final", True))
+                        cue = matcher.process_transcript(spoken, is_final=is_final)
                         await _safe_send(
                             {
                                 "type": "cue",
                                 **cue.to_dict(),
+                                "is_final": is_final,
                                 "heard_text": spoken.strip(),
                                 "tracker_engine": "browser-speech",
                             }
                         )
+                    elif msg_type == "flush":
+                        if cloud_session is not None and not fallback_latched:
+                            try:
+                                await asyncio.wait_for(
+                                    cloud_session.flush_audio_stream(), timeout=1.5
+                                )
+                            except Exception as exc:
+                                settings = config.load_settings(include_model_status=False)
+                                if bool(settings.get("auto_fallback_to_local", True)):
+                                    await _latch_cloud_fallback(exc)
+                                else:
+                                    await _safe_send(
+                                        {
+                                            "type": "error",
+                                            "code": "cloud_error",
+                                            "message": f"Gemini Live flush failed: {exc}",
+                                        }
+                                    )
+                        elif worker_task is not None and not worker_task.done():
+                            try:
+                                await asyncio.wait_for(local_queue.join(), timeout=1.5)
+                            except TimeoutError:
+                                pass
+                        await _safe_send({"type": "flushed"})
                     elif msg_type == "stop":
                         break
                 elif message.get("bytes") is not None and matcher is not None:
-                    raw_audio: bytes = message["bytes"]
+                    raw_audio = message["bytes"]
                     if cloud_session is not None and not fallback_latched:
                         if cloud_session.failed:
                             settings = config.load_settings(include_model_status=False)
                             if bool(settings.get("auto_fallback_to_local", True)):
                                 await _latch_cloud_fallback(
-                                    cloud_session.last_error or RuntimeError("Gemini Live disconnected")
+                                    cloud_session.last_error
+                                    or RuntimeError("Gemini Live disconnected")
                                 )
+                            else:
+                                continue
                         else:
                             try:
                                 await cloud_session.send_wav_chunk(raw_audio)
@@ -1295,38 +1872,33 @@ def create_app(
                                 if bool(settings.get("auto_fallback_to_local", True)):
                                     await _latch_cloud_fallback(exc)
                                 else:
-                                    logger.warning("Teleprompter cloud send error: %s", exc)
+                                    await _safe_send(
+                                        {
+                                            "type": "error",
+                                            "code": "cloud_error",
+                                            "message": f"Gemini Live send failed: {exc}",
+                                        }
+                                    )
                                     continue
 
-                    try:
-                        if fallback_latched:
-                            transcript = await active_teleprompter.transcribe_local_chunk(
-                                raw_audio,
-                                language,
-                                matcher.context_hint(),
-                                allow_fallback_when_cloud=True,
-                            )
-                        else:
-                            transcript = await active_teleprompter.transcribe_live_chunk(
-                                raw_audio,
-                                language,
-                                matcher.context_hint(),
-                            )
-                    except Exception as exc:
-                        logger.warning("Teleprompter live chunk error: %s", exc)
-                        transcript = ""
-                    if transcript:
-                        await _process_and_send_cue(transcript, active_engine)
+                    _ensure_local_worker()
+                    _put_drop_oldest(local_queue, raw_audio)
         except WebSocketDisconnect:
             pass
         finally:
             ws_closed = True
+            if worker_task is not None and not worker_task.done():
+                worker_task.cancel()
+                try:
+                    await worker_task
+                except (asyncio.CancelledError, Exception):
+                    pass
             if cloud_session is not None:
                 try:
                     await cloud_session.close()
                 except Exception:
                     pass
-            active_teleprompter.stop_whisper_tiny()
+            active_teleprompter.release_whisper_tiny(consumer_id)
 
     # --- Static Frontend Bundle Serving (Single Port 8810) ---
 

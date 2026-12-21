@@ -97,7 +97,7 @@ class ForgivingTeleprompterMatcher:
         *,
         language: str = "en",
         current_index: int = 0,
-        lookahead_window: int = 3,
+        lookahead_window: int = 5,
         advance_tail_ratio: float = 0.70,
         rolling_buffer_size: int = 10,
     ) -> None:
@@ -127,6 +127,7 @@ class ForgivingTeleprompterMatcher:
         )
         self._rolling_buffer_size: int = max(4, rolling_buffer_size)
         self._recent_tokens: deque[str] = deque(maxlen=self._rolling_buffer_size)
+        self._consecutive_misses: int = 0
 
     @property
     def next_index(self) -> int:
@@ -148,6 +149,7 @@ class ForgivingTeleprompterMatcher:
     def jump(self, index: int) -> TeleprompterCue:
         """Manual override (click/arrow keys) allowing jump to any valid sentence."""
         self._recent_tokens.clear()
+        self._consecutive_misses = 0
         if not self.sentences:
             self.current_index = 0
             self._token_cursor = 0
@@ -298,8 +300,37 @@ class ForgivingTeleprompterMatcher:
         cjk_count = sum(1 for tok in tokens if len(tok) == 1 and CJK_CHAR_RE.match(tok))
         return cjk_count >= len(tokens) * 0.6
 
-    def process_transcript(self, spoken_text: str) -> TeleprompterCue:
-        """Processes a spoken chunk forward-only; tracks word-by-word and ignores tangents."""
+    def _score_with_tail(
+        self,
+        chunk_tokens: list[str],
+        search_start: int,
+        search_end: int,
+    ) -> tuple[float, int, int, list[str]]:
+        """Scores full chunk plus trailing 5-8 token tail windows so long chunks don't dilute recall."""
+        best_score, m_start, m_end = self._find_best_span(chunk_tokens, search_start, search_end)
+        match_tokens = chunk_tokens
+
+        if len(chunk_tokens) > 8:
+            tail_sizes = sorted({min(8, max(5, sz)) for sz in (5, 6, 8) if sz < len(chunk_tokens)})
+            for tail_len in tail_sizes:
+                tail = chunk_tokens[-tail_len:]
+                t_score, t_start, t_end = self._find_best_span(tail, search_start, search_end)
+                if t_end > self._token_cursor and t_score > best_score + 0.01:
+                    best_score, m_start, m_end = t_score, t_start, t_end
+                    match_tokens = tail
+                elif t_score > best_score + 0.04 and t_end > m_end:
+                    best_score, m_start, m_end = t_score, t_start, t_end
+                    match_tokens = tail
+
+        return best_score, m_start, m_end, match_tokens
+
+    def process_transcript(self, spoken_text: str, *, is_final: bool = True) -> TeleprompterCue:
+        """Processes a spoken chunk forward-only; tracks word-by-word and ignores tangents.
+
+        When ``is_final=False`` (tentative interim hypothesis), stricter confidence is required,
+        multi-sentence jumps are damped, and ``_recent_tokens`` / ``_token_cursor`` are not locked
+        prematurely.
+        """
         if not self.sentences or not self._stream_tokens:
             return TeleprompterCue(0, 0, "", 0.0, True)
 
@@ -315,16 +346,16 @@ class ForgivingTeleprompterMatcher:
 
         max_sent_idx = min(len(self.sentences) - 1, self.current_index + self.lookahead_window)
         search_end = self._sent_ranges[max_sent_idx][1]
-        # Start search at the current token cursor (never backward past current_index start)
-        sent_start = self._sent_ranges[self.current_index][0]
-        # Allow a tiny 2-token overlap window when current sentence was just cued early
-        search_start = max(0, min(self._token_cursor, sent_start) if self._token_cursor < sent_start else self._token_cursor)
+        # Allow a small backward overlap tolerance (up to 6 tokens) so minor chunk overlap never
+        # zeroes out recall, while keeping _token_cursor strictly forward-only.
+        overlap_back = min(6, self._token_cursor)
+        search_start = max(0, self._token_cursor - overlap_back)
 
-        # If cursor is right at or after the tail of the current sentence (after early cueing),
-        # keep looking forward across the rest of the current stream + lookahead.
-        best_score, m_start, m_end = self._find_best_span(chunk_tokens, search_start, search_end)
+        best_score, m_start, m_end, match_tokens = self._score_with_tail(
+            chunk_tokens, search_start, search_end
+        )
 
-        # Also check rolling buffer continuation to catch phrases split across 2s audio chunks,
+        # Also check rolling buffer continuation to catch phrases split across audio chunks,
         # requiring that the *new* chunk itself contributes a real match past the current cursor.
         if self._recent_tokens and best_score >= 0.25:
             combined = (list(self._recent_tokens) + chunk_tokens)[-self._rolling_buffer_size :]
@@ -333,16 +364,41 @@ class ForgivingTeleprompterMatcher:
             if b_end > self._token_cursor and buf_score > best_score + 0.03:
                 best_score, m_start, m_end = buf_score, b_start, b_end
                 m_end = self._trim_span_end(chunk_tokens, b_start, b_end)
+                match_tokens = chunk_tokens
 
-        # Slightly stricter threshold for very short 2-token Latin chunks to avoid common-word tangents
-        if self._is_cjk_dominant(chunk_tokens):
+        # Slightly stricter threshold for very short 2-token Latin chunks to avoid common-word tangents.
+        if self._is_cjk_dominant(match_tokens):
             threshold = 0.45
-        elif len(chunk_tokens) <= 2:
+        elif len(match_tokens) <= 2:
             threshold = 0.62
         else:
             threshold = 0.46
 
-        if best_score < threshold or m_end <= m_start:
+        if not is_final:
+            threshold += 0.08
+
+        matched = best_score >= threshold and m_end > m_start
+
+        # Adaptive skip recovery: after 2 consecutive final misses, run one wider forward scan (+12).
+        if not matched and is_final:
+            self._consecutive_misses += 1
+            if self._consecutive_misses >= 2:
+                wide_max_idx = min(len(self.sentences) - 1, self.current_index + 12)
+                wide_end = self._sent_ranges[wide_max_idx][1]
+                if wide_end > search_end:
+                    w_score, w_start, w_end, w_tokens = self._score_with_tail(
+                        chunk_tokens, search_start, wide_end
+                    )
+                    if w_score >= 0.62 and w_end > w_start:
+                        best_score, m_start, m_end, match_tokens = (
+                            w_score,
+                            w_start,
+                            w_end,
+                            w_tokens,
+                        )
+                        matched = True
+
+        if not matched:
             return TeleprompterCue(
                 current_index=self.current_index,
                 next_index=self.next_index,
@@ -351,21 +407,27 @@ class ForgivingTeleprompterMatcher:
                 off_script=True,
             )
 
-        trimmed_end = self._trim_span_end(chunk_tokens, m_start, m_end)
-        # Enforce strict forward-only token cursor
-        self._token_cursor = max(self._token_cursor, trimmed_end)
-        self._recent_tokens.extend(chunk_tokens)
+        trimmed_end = self._trim_span_end(match_tokens, m_start, m_end)
+        effective_cursor = max(self._token_cursor, trimmed_end)
+        if is_final:
+            # Enforce strict forward-only token cursor and commit rolling context.
+            self._token_cursor = effective_cursor
+            self._recent_tokens.extend(chunk_tokens)
+            self._consecutive_misses = 0
 
-        hit_sent = self._stream_sent_idx[max(0, trimmed_end - 1)]
+        hit_sent = self._stream_sent_idx[max(0, effective_cursor - 1)]
 
         if hit_sent > self.current_index:
-            # Landed inside lookahead sentence (+1..+3): advance directly to it
-            self.current_index = min(hit_sent, len(self.sentences) - 1)
+            if not is_final and hit_sent > self.current_index + 1 and best_score < 0.78:
+                # Damp tentative interim jumps to at most +1 sentence unless confidence is very high.
+                self.current_index = min(self.current_index + 1, len(self.sentences) - 1)
+            else:
+                self.current_index = min(hit_sent, len(self.sentences) - 1)
         elif hit_sent == self.current_index:
-            # Advance smoothly once matched word cursor reaches the last ~25-30% of current sentence
+            # Advance smoothly once matched word cursor reaches the last ~25-30% of current sentence.
             s_start, s_end = self._sent_ranges[self.current_index]
             sent_len = max(1, s_end - s_start)
-            progress = (self._token_cursor - s_start) / float(sent_len)
+            progress = (effective_cursor - s_start) / float(sent_len)
             if progress >= self.advance_tail_ratio and self.current_index + 1 < len(self.sentences):
                 self.current_index = self.current_index + 1
 
