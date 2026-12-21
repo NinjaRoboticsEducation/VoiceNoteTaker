@@ -92,6 +92,40 @@ class LocalModelSpec:
     recommended: bool = False
 
 
+@dataclass(frozen=True)
+class LocalArchiveModelSpec:
+    """Catalog metadata for a verified local model archive extracted into a directory."""
+
+    id: str
+    archive_filename: str
+    sha256: str
+    url: str
+    extract_dir: str
+    required_files: tuple[str, ...]
+    size_gib: float
+    ram_gb: float
+    min_ram_gb: int
+    kind: Literal["live_stt"] = "live_stt"
+    recommended: bool = True
+
+
+SENSEVOICE_MODEL_DIR_NAME = "sensevoice-small-int8"
+
+SENSEVOICE_SPEC = LocalArchiveModelSpec(
+    id="sensevoice-small-int8",
+    archive_filename="sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2",
+    sha256="7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e",
+    url="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2",
+    extract_dir=SENSEVOICE_MODEL_DIR_NAME,
+    required_files=("model.int8.onnx", "tokens.txt"),
+    size_gib=0.223,
+    ram_gb=0.55,
+    min_ram_gb=4,
+    kind="live_stt",
+    recommended=True,
+)
+
+
 # Exact 5-tier GGUF catalog + Whisper models matching EchoLearning
 LOCAL_LLM_CATALOG: tuple[LocalModelSpec, ...] = (
     LocalModelSpec(
@@ -398,7 +432,7 @@ def default_task_routing(ai_mode: AIMode = "local", local_llm_tier: str = DEFAUL
         "structuring": {"provider": "local", "model": local_llm_tier},
         "wiki_ingest": {"provider": "local", "model": local_llm_tier},
         "ask_wiki": {"provider": "local", "model": local_llm_tier},
-        "teleprompter": {"provider": "local", "model": "whisper-tiny"},
+        "teleprompter": {"provider": "local", "model": "sensevoice-small-int8"},
         "summary": {"provider": "local", "model": local_llm_tier},
     }
 
@@ -549,18 +583,48 @@ def _is_nonempty_file(path: Path | None) -> bool:
     return bool(path is not None and path.is_file() and path.stat().st_size > 0)
 
 
+def _is_sensevoice_dir_ready(target_dir: Path | None) -> bool:
+    if target_dir is None or not target_dir.is_dir():
+        return False
+    return all(_is_nonempty_file(target_dir / fname) for fname in SENSEVOICE_SPEC.required_files)
+
+
+def get_sensevoice_model_dir(use_shared_override: bool | None = None) -> Path:
+    """Resolves the SenseVoice-Small (INT8) directory honoring shared/explicit model dirs."""
+    primary = get_models_dir(use_shared_override=use_shared_override) / SENSEVOICE_MODEL_DIR_NAME
+    if _is_sensevoice_dir_ready(primary):
+        return primary
+    explicit = os.getenv("VOICENOTE_MODELS_DIR") or os.getenv("SHARED_MODELS_DIR")
+    if use_shared_override is None and not explicit:
+        local_fallback = PROJECT_ROOT / "models" / SENSEVOICE_MODEL_DIR_NAME
+        if _is_sensevoice_dir_ready(local_fallback):
+            return local_fallback
+    return primary
+
+
+def is_sensevoice_installed(models_dir: Path | None = None) -> bool:
+    """Checks whether SenseVoice-Small (INT8) required files are installed and non-empty."""
+    if models_dir is not None:
+        return _is_sensevoice_dir_ready(models_dir / SENSEVOICE_MODEL_DIR_NAME)
+    return _is_sensevoice_dir_ready(get_sensevoice_model_dir())
+
+
 def get_whisper_models_status() -> dict[str, dict[str, bool]]:
-    """Reports Whisper Large-v3-Turbo and Tiny installation across local and EchoLearning dirs."""
+    """Reports Whisper and SenseVoice-Small installation across local and EchoLearning dirs."""
     local_dir = PROJECT_ROOT / "models"
     echo_dir = get_echolearning_models_dir()
     return {
         "local": {
             "large_installed": _is_nonempty_file(local_dir / "ggml-large-v3-turbo.bin"),
             "tiny_installed": _is_nonempty_file(local_dir / "ggml-tiny.bin"),
+            "sensevoice_installed": _is_sensevoice_dir_ready(local_dir / SENSEVOICE_MODEL_DIR_NAME),
         },
         "echo": {
             "large_installed": _is_nonempty_file(echo_dir / "ggml-large-v3-turbo.bin") if echo_dir else False,
             "tiny_installed": _is_nonempty_file(echo_dir / "ggml-tiny.bin") if echo_dir else False,
+            "sensevoice_installed": _is_sensevoice_dir_ready(echo_dir / SENSEVOICE_MODEL_DIR_NAME)
+            if echo_dir
+            else False,
         },
     }
 
@@ -845,8 +909,10 @@ def verify_owned_pid_command(pid: int, service_name: str) -> bool:
     svc = (service_name or "").strip().lower()
     if svc == "llama":
         return "llama-server" in lower
-    if svc in {"whisper", "whisper_tiny"}:
+    if svc == "whisper":
         return "whisper-server" in lower
+    if svc in {"live_stt", "whisper_tiny"}:
+        return "sensevoice_worker" in lower or "whisper-server" in lower
     if svc == "launcher":
         return "start.sh" in lower
     markers = (
@@ -854,6 +920,7 @@ def verify_owned_pid_command(pid: int, service_name: str) -> bool:
         "voicenotetaker",
         "llama-server",
         "whisper-server",
+        "sensevoice_worker",
         "start.sh",
     )
     return any(marker in lower for marker in markers)

@@ -223,9 +223,10 @@ async def test_teleprompter_engine_wav_passthrough_and_invalid_fragment_guard(
     # Corrupt / headerless WebM fragment returns empty bytes instead of HTTP 400 spam
     assert _ensure_wav_16k_bytes(b"\x1a\x45\xdf\xa3corrupt") == b""
 
+    monkeypatch.setenv("VOICENOTE_LIVE_STT_ENGINE", "whisper-tiny")
     router = HybridModelRouter(llama_url="http://127.0.0.1:1/v1", whisper_url="http://127.0.0.1:1")
     engine = TeleprompterEngine(router)
-    monkeypatch.setattr(engine, "is_whisper_tiny_running", lambda: True)
+    monkeypatch.setattr(engine, "is_live_stt_running", lambda: True)
 
     posted: dict[str, object] = {}
 

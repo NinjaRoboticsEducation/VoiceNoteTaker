@@ -206,6 +206,7 @@ export const apiClient = {
   startModelDownload(payload: {
     model_ids: string[];
     include_whisper_tiny?: boolean;
+    include_sensevoice?: boolean;
     reuse_echolearning?: boolean;
   }): Promise<{ job_id: string; status: string }> {
     return requestJson('/models/download', {

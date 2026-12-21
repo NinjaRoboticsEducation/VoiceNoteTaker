@@ -135,10 +135,19 @@ function joinLiveSegments(prev: string, next: string, lang: SpeakingLanguage): s
   return `${cleanPrev}${sep}${cleanNext}`;
 }
 
+function toLiveAudioMode(engine: string): LiveAudioMode | null {
+  const norm = engine.toLowerCase();
+  if (norm.includes('gemini')) return 'gemini-live';
+  if (norm.includes('sensevoice')) return 'local-sensevoice';
+  if (norm.includes('whisper')) return 'local-whisper-tiny';
+  return null;
+}
+
 function formatLiveEngineBadge(engine: string, t: (key: string) => string): string {
-  return engine.toLowerCase().includes('gemini')
-    ? t('studio.livePreviewEngineGemini')
-    : t('studio.livePreviewEngineLocal');
+  const norm = engine.toLowerCase();
+  if (norm.includes('gemini')) return t('studio.livePreviewEngineGemini');
+  if (norm.includes('sensevoice')) return t('studio.livePreviewEngineSenseVoice');
+  return t('studio.livePreviewEngineLocal');
 }
 
 function getInitialStage(draft: DraftState | null): 'capture' | 'stage1' | 'stage2' {
@@ -225,7 +234,7 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
   const [liveStatus, setLiveStatus] = useState<
     'idle' | 'warming' | 'listening' | 'finalizing' | 'error'
   >('idle');
-  const [liveEngine, setLiveEngine] = useState('local_whisper_tiny');
+  const [liveEngine, setLiveEngine] = useState('local-sensevoice');
   const [liveFinalText, setLiveFinalText] = useState('');
   const [liveInterimText, setLiveInterimText] = useState('');
   const [liveFallbackNotice, setLiveFallbackNotice] = useState<string | null>(null);
@@ -247,7 +256,7 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const liveWsRef = useRef<WebSocket | null>(null);
   const liveTapRef = useRef<LiveAudioTapHandle | null>(null);
-  const liveModeRef = useRef<LiveAudioMode>('local-whisper-tiny');
+  const liveModeRef = useRef<LiveAudioMode>('local-sensevoice');
   const liveFinalTextRef = useRef('');
   const liveFlushResolveRef = useRef<(() => void) | null>(null);
   const lastLiveLevelUpdateRef = useRef(0);
@@ -418,7 +427,12 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
   };
 
   const resolveLiveInitialMode = (): LiveAudioMode => {
-    if (stage1ProviderOverride === 'local') return 'local-whisper-tiny';
+    const preferredLocal: LiveAudioMode =
+      settings?.whisper_models_status?.local?.sensevoice_installed ||
+      settings?.whisper_models_status?.echo?.sensevoice_installed
+        ? 'local-sensevoice'
+        : 'local-whisper-tiny';
+    if (stage1ProviderOverride === 'local') return preferredLocal;
     if (stage1ProviderOverride === 'gemini') return 'gemini-live';
     const sttProvider =
       settings?.ai_mode === 'local'
@@ -426,7 +440,7 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
         : settings?.ai_mode === 'cloud'
           ? 'gemini'
           : settings?.task_routing?.transcription?.provider;
-    return sttProvider === 'gemini' ? 'gemini-live' : 'local-whisper-tiny';
+    return sttProvider === 'gemini' ? 'gemini-live' : preferredLocal;
   };
 
   const handleStartRecording = async () => {
@@ -480,7 +494,13 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
         } else {
           const initialMode = resolveLiveInitialMode();
           liveModeRef.current = initialMode;
-          setLiveEngine(initialMode === 'gemini-live' ? 'gemini_live' : 'local_whisper_tiny');
+          setLiveEngine(
+            initialMode === 'gemini-live'
+              ? 'gemini_live'
+              : initialMode === 'local-sensevoice'
+                ? 'local-sensevoice'
+                : 'local-whisper-tiny',
+          );
           setLiveStatus('warming');
           try {
             const ws = new WebSocket(apiClient.getStudioLiveWsUrl());
@@ -501,9 +521,17 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
               try {
                 const msg = JSON.parse(String(event.data)) as StudioLiveWsMessage;
                 if (msg.type === 'status') {
-                  if (msg.engine) setLiveEngine(msg.engine);
+                  if (msg.engine) {
+                    setLiveEngine(msg.engine);
+                    const nextMode = toLiveAudioMode(msg.engine);
+                    if (nextMode) {
+                      liveModeRef.current = nextMode;
+                      liveTapRef.current?.setMode(nextMode);
+                    }
+                  }
                   if (
                     msg.state === 'warming' ||
+                    msg.state === 'warming_up' ||
                     msg.state === 'loading' ||
                     msg.state === 'starting'
                   ) {
@@ -516,7 +544,14 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
                     if (msg.message) setLiveError(msg.message);
                   }
                 } else if (msg.type === 'transcript') {
-                  if (msg.engine) setLiveEngine(msg.engine);
+                  if (msg.engine) {
+                    setLiveEngine(msg.engine);
+                    const nextMode = toLiveAudioMode(msg.engine);
+                    if (nextMode) {
+                      liveModeRef.current = nextMode;
+                      liveTapRef.current?.setMode(nextMode);
+                    }
+                  }
                   const chunkText = (msg.text || '').trim();
                   if (msg.is_final) {
                     if (chunkText) {
@@ -538,9 +573,13 @@ export const StudioRecorder: React.FC<StudioRecorderProps> = ({
                 } else if (msg.type === 'notice') {
                   setLiveFallbackNotice(msg.message || t('studio.liveFallbackDefault'));
                   if (msg.code === 'cloud_fallback_local') {
-                    liveModeRef.current = 'local-whisper-tiny';
-                    liveTapRef.current?.setMode('local-whisper-tiny');
-                    setLiveEngine('local_whisper_tiny');
+                    const fallbackMode: LiveAudioMode =
+                      msg.engine && msg.engine.toLowerCase().includes('whisper')
+                        ? 'local-whisper-tiny'
+                        : 'local-sensevoice';
+                    liveModeRef.current = fallbackMode;
+                    liveTapRef.current?.setMode(fallbackMode);
+                    setLiveEngine(msg.engine || fallbackMode);
                   } else if (msg.engine) {
                     setLiveEngine(msg.engine);
                   }

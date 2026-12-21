@@ -149,7 +149,7 @@ def test_whisper_tiny_ref_counting_and_ownership_guard(
     started_calls = 0
     stopped_calls = 0
 
-    monkeypatch.setattr(engine, "is_whisper_tiny_running", lambda: started_calls > stopped_calls)
+    monkeypatch.setattr(engine, "is_live_stt_running", lambda: started_calls > stopped_calls)
 
     def _fake_start(*, allow_fallback_when_cloud: bool = False) -> bool:
         nonlocal started_calls
@@ -161,8 +161,8 @@ def test_whisper_tiny_ref_counting_and_ownership_guard(
         stopped_calls += 1
         return True
 
-    monkeypatch.setattr(engine, "start_whisper_tiny", _fake_start)
-    monkeypatch.setattr(engine, "_stop_whisper_tiny_unlocked", _fake_stop)
+    monkeypatch.setattr(engine, "start_live_stt", _fake_start)
+    monkeypatch.setattr(engine, "_stop_live_stt_unlocked", _fake_stop)
 
     assert engine.acquire_whisper_tiny("studio:1") is True
     assert engine.acquire_whisper_tiny("teleprompter:1") is True
@@ -348,6 +348,7 @@ def test_studio_live_ws_privacy_lock_backpressure_and_flush(
     data_dir.mkdir()
     monkeypatch.setenv("VOICENOTE_DATA_DIR", str(data_dir))
     monkeypatch.setenv("VOICENOTE_PIDS_DIR", str(tmp_path / ".pids"))
+    monkeypatch.setenv("VOICENOTE_LIVE_STT_ENGINE", "whisper-tiny")
     config.save_settings({"ai_mode": "local", "auto_fallback_to_local": True})
 
     router = HybridModelRouter(llama_url="http://127.0.0.1:1/v1", whisper_url="http://127.0.0.1:1")
@@ -381,9 +382,9 @@ def test_studio_live_ws_privacy_lock_backpressure_and_flush(
 
     monkeypatch.setattr(engine, "create_cloud_live_session", _forbidden_cloud)
     monkeypatch.setattr(engine, "transcribe_local_chunk", _slow_local_chunk)
-    monkeypatch.setattr(engine, "acquire_whisper_tiny", lambda _cid, **_kw: True)
-    monkeypatch.setattr(engine, "release_whisper_tiny", lambda _cid: False)
-    monkeypatch.setattr(engine, "is_whisper_tiny_running", lambda: True)
+    monkeypatch.setattr(engine, "acquire_live_stt", lambda _cid, **_kw: True)
+    monkeypatch.setattr(engine, "release_live_stt", lambda _cid: False)
+    monkeypatch.setattr(engine, "is_live_stt_running", lambda: True)
 
     app = create_app(router=router, wiki_service=wiki_svc, teleprompter_engine=engine)
 
@@ -435,6 +436,7 @@ def test_studio_live_ws_one_way_cloud_fallback_latch(
     data_dir.mkdir()
     monkeypatch.setenv("VOICENOTE_DATA_DIR", str(data_dir))
     monkeypatch.setenv("VOICENOTE_PIDS_DIR", str(tmp_path / ".pids"))
+    monkeypatch.setenv("VOICENOTE_LIVE_STT_ENGINE", "whisper-tiny")
     monkeypatch.setenv("GEMINI_API_KEY", "test-fake-gemini-key-1234567890")
     config.save_settings({"ai_mode": "cloud", "auto_fallback_to_local": True})
 
@@ -470,8 +472,8 @@ def test_studio_live_ws_one_way_cloud_fallback_latch(
 
     monkeypatch.setattr(engine, "create_cloud_live_session", _fake_create_cloud)
     monkeypatch.setattr(engine, "transcribe_local_chunk", _fake_local)
-    monkeypatch.setattr(engine, "acquire_whisper_tiny", lambda _cid, **_kw: True)
-    monkeypatch.setattr(engine, "release_whisper_tiny", lambda _cid: False)
+    monkeypatch.setattr(engine, "acquire_live_stt", lambda _cid, **_kw: True)
+    monkeypatch.setattr(engine, "release_live_stt", lambda _cid: False)
 
     app = create_app(router=router, wiki_service=wiki_svc, teleprompter_engine=engine)
     wav = _make_wav_16k(400)

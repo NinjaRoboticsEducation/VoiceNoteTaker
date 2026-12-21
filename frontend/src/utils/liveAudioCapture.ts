@@ -1,4 +1,4 @@
-export type LiveAudioMode = 'gemini-live' | 'local-whisper-tiny';
+export type LiveAudioMode = 'gemini-live' | 'local-sensevoice' | 'local-whisper-tiny';
 export type LiveAudioProfile = 'studio' | 'teleprompter';
 
 export interface LiveAudioChunkMeta {
@@ -35,15 +35,19 @@ const GEMINI_FRAME_SAMPLES = 5600; // 350 ms @ 16 kHz
 const GEMINI_PAUSE_FLUSH_MS = 900;
 const GEMINI_MIN_FLUSH_SAMPLES = 800; // 50 ms @ 16 kHz
 
-// Local whisper-tiny non-overlapping framing
+// Local non-overlapping framing (Whisper Tiny default vs snappier SenseVoice-Small INT8)
 const STUDIO_PRE_ROLL_SAMPLES = 3200; // 200 ms
 const STUDIO_PAUSE_FLUSH_MS = 600;
 const STUDIO_MAX_SEGMENT_SAMPLES = 56000; // 3.5 s
 
 const PROMPTER_PRE_ROLL_SAMPLES = 2400; // 150 ms
-const PROMPTER_PAUSE_FLUSH_MS = 450;
-const PROMPTER_MIN_BURST_SAMPLES = 19200; // 1.2 s
-const PROMPTER_MAX_SEGMENT_SAMPLES = 35200; // 2.2 s
+const PROMPTER_WHISPER_PAUSE_FLUSH_MS = 450;
+const PROMPTER_WHISPER_MIN_BURST_SAMPLES = 19200; // 1.2 s
+const PROMPTER_WHISPER_MAX_SEGMENT_SAMPLES = 35200; // 2.2 s
+
+const PROMPTER_SENSEVOICE_PAUSE_FLUSH_MS = 350;
+const PROMPTER_SENSEVOICE_MIN_BURST_SAMPLES = 12800; // 0.8 s
+const PROMPTER_SENSEVOICE_MAX_SEGMENT_SAMPLES = 28800; // 1.8 s
 
 const LOCAL_MIN_FLUSH_SAMPLES = 3200; // 200 ms
 
@@ -143,13 +147,30 @@ export function createLiveAudioTap(
   let stopped = false;
   let currentMode: LiveAudioMode = opts.mode;
 
-  // Profile constants for local-whisper-tiny
+  // Profile constants resolved dynamically so setMode() upgrades/downgrades VAD timing immediately
   const preRollMaxSamples =
     opts.profile === 'studio' ? STUDIO_PRE_ROLL_SAMPLES : PROMPTER_PRE_ROLL_SAMPLES;
-  const localPauseFlushMs =
-    opts.profile === 'studio' ? STUDIO_PAUSE_FLUSH_MS : PROMPTER_PAUSE_FLUSH_MS;
-  const localMaxSegmentSamples =
-    opts.profile === 'studio' ? STUDIO_MAX_SEGMENT_SAMPLES : PROMPTER_MAX_SEGMENT_SAMPLES;
+  const getLocalTiming = () => {
+    if (opts.profile === 'studio') {
+      return {
+        pauseFlushMs: STUDIO_PAUSE_FLUSH_MS,
+        minBurstSamples: 0,
+        maxSegmentSamples: STUDIO_MAX_SEGMENT_SAMPLES,
+      };
+    }
+    if (currentMode === 'local-sensevoice') {
+      return {
+        pauseFlushMs: PROMPTER_SENSEVOICE_PAUSE_FLUSH_MS,
+        minBurstSamples: PROMPTER_SENSEVOICE_MIN_BURST_SAMPLES,
+        maxSegmentSamples: PROMPTER_SENSEVOICE_MAX_SEGMENT_SAMPLES,
+      };
+    }
+    return {
+      pauseFlushMs: PROMPTER_WHISPER_PAUSE_FLUSH_MS,
+      minBurstSamples: PROMPTER_WHISPER_MIN_BURST_SAMPLES,
+      maxSegmentSamples: PROMPTER_WHISPER_MAX_SEGMENT_SAMPLES,
+    };
+  };
 
   // Auto-calibrating asymmetric noise floor state
   let noiseFloor = 0.012;
@@ -255,7 +276,7 @@ export function createLiveAudioTap(
       rms,
       threshold: currentThreshold,
       durationMs,
-      mode: 'local-whisper-tiny',
+      mode: currentMode === 'gemini-live' ? 'local-whisper-tiny' : currentMode,
     });
   };
 
@@ -344,7 +365,8 @@ export function createLiveAudioTap(
       return;
     }
 
-    // local-whisper-tiny mode: non-overlapping speech bursts, skip pure silence
+    // local-sensevoice / local-whisper-tiny mode: non-overlapping speech bursts, skip pure silence
+    const { pauseFlushMs, minBurstSamples, maxSegmentSamples } = getLocalTiming();
     if (!localInSpeech) {
       if (isSpeech) {
         localInSpeech = true;
@@ -368,12 +390,12 @@ export function createLiveAudioTap(
 
     const reachedTeleprompterBurst =
       opts.profile === 'teleprompter' &&
-      segmentSamples >= PROMPTER_MIN_BURST_SAMPLES &&
+      segmentSamples >= minBurstSamples &&
       localSilenceMs >= 200;
 
     if (
-      localSilenceMs >= localPauseFlushMs ||
-      segmentSamples >= localMaxSegmentSamples ||
+      localSilenceMs >= pauseFlushMs ||
+      segmentSamples >= maxSegmentSamples ||
       reachedTeleprompterBurst
     ) {
       flushLocalSegment(LOCAL_MIN_FLUSH_SAMPLES);

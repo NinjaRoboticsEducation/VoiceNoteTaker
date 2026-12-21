@@ -97,14 +97,30 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     return reuseEcho ? Boolean(model.installed_echo || model.installed_local) : Boolean(model.installed_local);
   }, [settings?.available_local_models, selectedModelTier, reuseEcho]);
 
+  const isSenseVoiceInstalled = useMemo(() => {
+    const ws = settings?.whisper_models_status;
+    if (!ws) return false;
+    return reuseEcho
+      ? Boolean(ws.echo.sensevoice_installed || ws.local.sensevoice_installed)
+      : Boolean(ws.local.sensevoice_installed);
+  }, [settings?.whisper_models_status, reuseEcho]);
+
+  const isTinyFallbackInstalled = useMemo(() => {
+    const ws = settings?.whisper_models_status;
+    if (!ws) return false;
+    return reuseEcho
+      ? Boolean(ws.echo.tiny_installed || ws.local.tiny_installed)
+      : Boolean(ws.local.tiny_installed);
+  }, [settings?.whisper_models_status, reuseEcho]);
+
   const isWhisperInstalled = useMemo(() => {
     const ws = settings?.whisper_models_status;
     if (!ws) return false;
-    if (reuseEcho) {
-      return (ws.echo.large_installed || ws.local.large_installed) && (ws.echo.tiny_installed || ws.local.tiny_installed);
-    }
-    return ws.local.large_installed && ws.local.tiny_installed;
-  }, [settings?.whisper_models_status, reuseEcho]);
+    const largeReady = reuseEcho
+      ? ws.echo.large_installed || ws.local.large_installed
+      : ws.local.large_installed;
+    return largeReady && isSenseVoiceInstalled && isTinyFallbackInstalled;
+  }, [settings?.whisper_models_status, reuseEcho, isSenseVoiceInstalled, isTinyFallbackInstalled]);
 
   const areLocalServersReady =
     health?.llm?.status === 'ready' && health?.whisper?.status === 'ready';
@@ -215,6 +231,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
       const started = await apiClient.startModelDownload({
         model_ids: [selectedModelTier, 'whisper-large-v3-turbo'],
         include_whisper_tiny: true,
+        include_sensevoice: true,
         reuse_echolearning: reuseEcho,
       });
       setDownloadStatus({
@@ -454,6 +471,30 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                   <option value="qwen3.5-9b-q4_k_m">{t('onboarding.modelOption9bQ4')}</option>
                   <option value="qwen3.5-4b-q6_k">{t('onboarding.modelOption4bQ6')}</option>
                 </select>
+              </div>
+
+              {/* Live STT Model Status */}
+              <div
+                data-testid="onboarding-live-stt-status"
+                className="hairline-border mt-3 space-y-1 rounded-[4px] bg-[#ffffff] px-2.5 py-2 text-[11px] text-[#1a2332]"
+              >
+                <div className="font-medium text-[#1a2332]">{t('onboarding.liveSttStatusLabel')}</div>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[#4a5b6c]">
+                  <span
+                    className={
+                      isSenseVoiceInstalled ? 'font-medium text-[#2d8b8b]' : 'text-[#8f5414]'
+                    }
+                  >
+                    {isSenseVoiceInstalled
+                      ? t('onboarding.sensevoiceInstalled')
+                      : t('onboarding.sensevoiceMissing')}
+                  </span>
+                  <span>
+                    {isTinyFallbackInstalled
+                      ? t('onboarding.tinyFallbackInstalled')
+                      : t('onboarding.tinyFallbackMissing')}
+                  </span>
+                </div>
               </div>
 
               <label

@@ -20,6 +20,7 @@ dependencies = [
     "rich>=13.9,<15",
     "pillow>=11.0,<13",
     "python-dotenv>=1.0.0",
+    "sherpa-onnx>=2.0.4,<3",
 ]
 
 [project.optional-dependencies]

@@ -138,6 +138,7 @@ async def test_downloader_targets_local_dir_saves_default_and_starts_servers(
     job = mgr.start_download(
         ["qwen3.5-4b-q6_k", "whisper-large-v3-turbo"],
         include_whisper_tiny=True,
+        include_sensevoice=False,
         reuse_echolearning=False,
     )
     await mgr._tasks[job.job_id]

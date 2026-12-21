@@ -241,6 +241,32 @@ def filter_whisper_hallucinations(text: str) -> str:
     return cleaned
 
 
+_SENSEVOICE_TAG_RE = re.compile(r"<\|[^|]+\|>")
+_INTER_CJK_SPACE_RE = re.compile(
+    r"(?<=[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\u3000-\u303f\uff00-\uffef])\s+"
+    r"(?=[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\u3000-\u303f\uff00-\uffef])"
+)
+
+
+def clean_sensevoice_output(text: str, language: str = "auto") -> str:
+    """Cleans SenseVoice rich-transcription output for live display and teleprompter matching.
+
+    1. Strips inline ``<|...|>`` tags (e.g. ``<|ja|>``, ``<|NEUTRAL|>``, ``<|withitn|>``).
+    2. Collapses stray spaces between adjacent Japanese/CJK characters while keeping English spacing.
+    3. Applies OpenCC script normalization for ``zh-Hant`` / ``zh-Hans``.
+    4. Filters empty/punctuation-only/boilerplate outputs via ``filter_whisper_hallucinations``.
+    """
+    if not text:
+        return ""
+    cleaned = _SENSEVOICE_TAG_RE.sub("", text)
+    cleaned = _INTER_CJK_SPACE_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return ""
+    normalized = normalize_chinese_script(cleaned, language)
+    return filter_whisper_hallucinations(normalized)
+
+
 def ensure_wav_16k_bytes(audio_bytes: bytes, mime_type: str = "audio/wav") -> bytes:
     """Returns valid 16 kHz mono WAV bytes, converting non-WAV audio via ffmpeg when possible."""
     if len(audio_bytes) >= 12 and audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE":
@@ -654,6 +680,7 @@ __all__ = [
     "GEMINI_LIVE_LANGUAGE_CODES",
     "GeminiLiveSession",
     "TranscriptCallback",
+    "clean_sensevoice_output",
     "ensure_wav_16k_bytes",
     "extract_cumulative_delta",
     "extract_pcm_16k",

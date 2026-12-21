@@ -38,7 +38,12 @@ from .models.downloader import ModelDownloadManager
 from .models.router import HybridModelRouter, LocalNetworkViolationError, RouteDecision
 from .models.server_manager import LocalServerManager
 from .teleprompter.engine import GeminiLiveSession, TeleprompterEngine
-from .teleprompter.matcher import ForgivingTeleprompterMatcher, split_script_sentences
+from .teleprompter.matcher import (
+    ForgivingTeleprompterMatcher,
+    TeleprompterCue,
+    TrackingMode,
+    split_script_sentences,
+)
 from .templates_store import (
     create_template,
     delete_template,
@@ -81,6 +86,7 @@ class GeminiKeyTestRequest(BaseModel):
 class ModelDownloadRequest(BaseModel):
     model_ids: list[str] = Field(default_factory=lambda: [config.DEFAULT_LOCAL_LLM_ID])
     include_whisper_tiny: bool = True
+    include_sensevoice: bool = True
     reuse_echolearning: bool = False
 
 
@@ -351,7 +357,7 @@ def create_app(
     async def lifespan(_app: FastAPI):
         active_wiki.ensure_initialized()
         yield
-        active_teleprompter.stop_whisper_tiny(force=True)
+        active_teleprompter.stop_live_stt(force=True)
 
     app = FastAPI(
         title="VoiceNoteTaker",
@@ -378,7 +384,9 @@ def create_app(
     async def get_health() -> dict[str, Any]:
         llm_status = await active_router.check_local_llm_health()
         whisper_status = await active_router.check_whisper_health()
-        tp_running = active_teleprompter.is_whisper_tiny_running()
+        tp_running = active_teleprompter.is_live_stt_running()
+        available_local = active_teleprompter.resolve_local_live_engine()
+        active_tp_engine = active_teleprompter.active_local_engine if tp_running else available_local
         return {
             "ready": True,
             "app": "VoiceNoteTaker",
@@ -389,6 +397,8 @@ def create_app(
             "teleprompter_whisper": {
                 "status": "running" if tp_running else "stopped",
                 "url": active_router.teleprompter_whisper_url,
+                "engine": active_tp_engine,
+                "available_local_engine": available_local,
             },
             "studio_live_ws": True,
             "cloud": config.get_gemini_key_status(),
@@ -406,7 +416,7 @@ def create_app(
             **info,
             "active_jobs": {
                 "downloads_running": downloads_running,
-                "teleprompter_active": active_teleprompter.is_whisper_tiny_running(),
+                "teleprompter_active": active_teleprompter.is_live_stt_running(),
             },
         }
 
@@ -436,9 +446,9 @@ def create_app(
         async def _deferred_shutdown() -> None:
             await asyncio.sleep(0.35)
             try:
-                active_teleprompter.stop_whisper_tiny(force=True)
+                active_teleprompter.stop_live_stt(force=True)
             except Exception as exc:
-                logger.warning("Failed to stop whisper_tiny during shutdown: %s", exc)
+                logger.warning("Failed to stop live STT during shutdown: %s", exc)
             try:
                 active_server_manager.shutdown_owned_ai_services()
             except Exception as exc:
@@ -489,6 +499,7 @@ def create_app(
         job = active_downloads.start_download(
             req.model_ids,
             include_whisper_tiny=req.include_whisper_tiny,
+            include_sensevoice=req.include_sensevoice,
             reuse_echolearning=req.reuse_echolearning,
         )
         return {"job_id": job.job_id, "status": job.status}
@@ -1150,6 +1161,13 @@ def create_app(
             return active_router.resolve_route("teleprompter", provider_override="local"), privacy_err
         return active_router.resolve_route("teleprompter", provider_override=override), None
 
+    def _format_local_engine_label(engine_name: str) -> str:
+        return (
+            "local SenseVoice-Small (INT8)"
+            if engine_name == "local-sensevoice"
+            else "local whisper-tiny"
+        )
+
     # --- Studio Live Speech Preview ---
 
     @app.websocket("/ws/studio/live-transcribe")
@@ -1159,7 +1177,8 @@ def create_app(
         language = "en"
         cloud_session: GeminiLiveSession | None = None
         fallback_latched = False
-        active_engine = "local-whisper-tiny"
+        allow_local_fallback = False
+        active_engine: str = active_teleprompter.resolve_local_live_engine()
         send_lock = asyncio.Lock()
         ws_closed = False
         local_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=3)
@@ -1190,7 +1209,7 @@ def create_app(
                         raw_audio,
                         language,
                         "",
-                        allow_fallback_when_cloud=fallback_latched,
+                        allow_fallback_when_cloud=allow_local_fallback or fallback_latched,
                         filter_hallucinations=True,
                     )
                     if text and text.strip():
@@ -1200,7 +1219,7 @@ def create_app(
                                 "segment_id": _next_segment_id(),
                                 "text": text.strip(),
                                 "is_final": True,
-                                "engine": "local-whisper-tiny",
+                                "engine": active_teleprompter.active_local_engine,
                             }
                         )
                 except asyncio.CancelledError:
@@ -1216,11 +1235,11 @@ def create_app(
                 worker_task = asyncio.create_task(_local_worker())
 
         async def _latch_cloud_fallback(exc: Exception) -> None:
-            nonlocal fallback_latched, active_engine, cloud_session, current_cloud_seg_id
+            nonlocal fallback_latched, allow_local_fallback, active_engine, cloud_session, current_cloud_seg_id
             if fallback_latched:
                 return
             fallback_latched = True
-            active_engine = "local-whisper-tiny"
+            allow_local_fallback = True
             current_cloud_seg_id = None
             old_session = cloud_session
             cloud_session = None
@@ -1229,29 +1248,33 @@ def create_app(
                     await old_session.close()
                 except Exception:
                     pass
-            logger.warning(
-                "Gemini Live studio preview failed (%s); latching session to local whisper-tiny.",
-                exc,
-            )
             acquired = await asyncio.to_thread(
-                active_teleprompter.acquire_whisper_tiny,
+                active_teleprompter.acquire_live_stt,
                 consumer_id,
                 allow_fallback_when_cloud=True,
+            )
+            active_engine = active_teleprompter.active_local_engine
+            local_label = _format_local_engine_label(active_engine)
+            logger.warning(
+                "Gemini Live studio preview failed (%s); latching session to %s.",
+                exc,
+                local_label,
             )
             _ensure_local_worker()
             await _safe_send(
                 {
                     "type": "notice",
                     "code": "cloud_fallback_local",
+                    "engine": active_engine,
                     "message": (
-                        f"Gemini Live unavailable ({exc}); switched this session to local whisper-tiny."
+                        f"Gemini Live unavailable ({exc}); switched this session to {local_label}."
                     ),
                 }
             )
             await _safe_send(
                 {
                     "type": "status",
-                    "engine": "local-whisper-tiny",
+                    "engine": active_engine,
                     "state": "ready" if acquired else "unavailable",
                 }
             )
@@ -1347,20 +1370,22 @@ def create_app(
                         auto_fallback = bool(settings.get("auto_fallback_to_local", True))
 
                         if route.provider == "local":
-                            active_engine = "local-whisper-tiny"
-                            if not active_teleprompter.is_whisper_tiny_running():
+                            allow_local_fallback = True
+                            preferred_engine = active_teleprompter.resolve_local_live_engine()
+                            if not active_teleprompter.is_live_stt_running():
                                 await _safe_send(
                                     {
                                         "type": "status",
-                                        "engine": active_engine,
+                                        "engine": preferred_engine,
                                         "state": "warming_up",
                                     }
                                 )
                             acquired = await asyncio.to_thread(
-                                active_teleprompter.acquire_whisper_tiny,
+                                active_teleprompter.acquire_live_stt,
                                 consumer_id,
                                 allow_fallback_when_cloud=True,
                             )
+                            active_engine = active_teleprompter.active_local_engine
                             _ensure_local_worker()
                             await _safe_send(
                                 {
@@ -1468,7 +1493,7 @@ def create_app(
                                     )
                                     continue
 
-                    if active_engine == "local-whisper-tiny" or fallback_latched:
+                    if active_engine in {"local-sensevoice", "local-whisper-tiny"} or fallback_latched:
                         _ensure_local_worker()
                         _put_drop_oldest(local_queue, raw_audio)
         except WebSocketDisconnect:
@@ -1486,7 +1511,7 @@ def create_app(
                     await cloud_session.close()
                 except Exception:
                     pass
-            active_teleprompter.release_whisper_tiny(consumer_id)
+            active_teleprompter.release_live_stt(consumer_id)
 
     # --- Forgiving Teleprompter ---
 
@@ -1497,9 +1522,12 @@ def create_app(
         tiny_running = False
         engine_name = "manual-fallback"
         if route.provider == "local":
-            tiny_running = active_teleprompter.acquire_whisper_tiny("teleprompter:prepare")
+            tiny_running = active_teleprompter.acquire_live_stt(
+                "teleprompter:prepare",
+                allow_fallback_when_cloud=True,
+            )
             if tiny_running:
-                engine_name = "local-whisper-tiny"
+                engine_name = active_teleprompter.active_local_engine
         elif config.is_gemini_configured():
             engine_name = "gemini-live"
 
@@ -1512,7 +1540,7 @@ def create_app(
 
     @app.post("/api/teleprompter/stop")
     async def post_teleprompter_stop() -> dict[str, bool]:
-        stopped = active_teleprompter.release_whisper_tiny("teleprompter:prepare")
+        stopped = active_teleprompter.release_live_stt("teleprompter:prepare")
         return {"stopped": stopped}
 
     @app.websocket("/ws/teleprompter")
@@ -1523,11 +1551,29 @@ def create_app(
         language = "en"
         cloud_session: GeminiLiveSession | None = None
         fallback_latched = False
-        active_engine = "local-whisper-tiny"
+        allow_local_fallback = False
+        active_engine: str = active_teleprompter.resolve_local_live_engine()
         send_lock = asyncio.Lock()
         ws_closed = False
         local_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=3)
         worker_task: asyncio.Task[None] | None = None
+        manual_jump_ts = 0.0
+
+        def _build_cue_payload(
+            cue: TeleprompterCue,
+            *,
+            is_final: bool,
+            heard_text: str,
+            tracker_engine: str,
+        ) -> dict[str, Any]:
+            return {
+                "type": "cue",
+                **cue.to_dict(),
+                "tracking_mode": matcher.tracking_mode if matcher is not None else "presentation",
+                "is_final": is_final,
+                "heard_text": heard_text,
+                "tracker_engine": tracker_engine,
+            }
 
         async def _safe_send(payload: dict[str, Any]) -> None:
             if ws_closed:
@@ -1546,13 +1592,12 @@ def create_app(
                 return
             cue = matcher.process_transcript(transcript, is_final=is_final)
             await _safe_send(
-                {
-                    "type": "cue",
-                    **cue.to_dict(),
-                    "is_final": is_final,
-                    "heard_text": transcript.strip(),
-                    "tracker_engine": engine_label,
-                }
+                _build_cue_payload(
+                    cue,
+                    is_final=is_final,
+                    heard_text=transcript.strip(),
+                    tracker_engine=engine_label,
+                )
             )
 
         async def _local_worker() -> None:
@@ -1564,15 +1609,22 @@ def create_app(
                 try:
                     if matcher is None:
                         continue
+                    epoch_before = matcher.jump_epoch
                     transcript = await active_teleprompter.transcribe_local_chunk(
                         raw_audio,
                         language,
                         matcher.context_hint(),
-                        allow_fallback_when_cloud=fallback_latched,
+                        allow_fallback_when_cloud=allow_local_fallback or fallback_latched,
                         filter_hallucinations=True,
                     )
+                    if matcher is None or matcher.jump_epoch != epoch_before:
+                        continue
                     if transcript:
-                        await _process_and_send_cue(transcript, active_engine, is_final=True)
+                        await _process_and_send_cue(
+                            transcript,
+                            active_teleprompter.active_local_engine,
+                            is_final=True,
+                        )
                 except asyncio.CancelledError:
                     return
                 except Exception as exc:
@@ -1586,11 +1638,11 @@ def create_app(
                 worker_task = asyncio.create_task(_local_worker())
 
         async def _latch_cloud_fallback(exc: Exception) -> None:
-            nonlocal fallback_latched, active_engine, cloud_session
+            nonlocal fallback_latched, allow_local_fallback, active_engine, cloud_session
             if fallback_latched:
                 return
             fallback_latched = True
-            active_engine = "local-whisper-tiny"
+            allow_local_fallback = True
             old_session = cloud_session
             cloud_session = None
             if old_session is not None:
@@ -1598,36 +1650,43 @@ def create_app(
                     await old_session.close()
                 except Exception:
                     pass
-            logger.warning(
-                "Gemini Live teleprompter failed (%s); latching session to local whisper-tiny.",
-                exc,
-            )
             acquired = await asyncio.to_thread(
-                active_teleprompter.acquire_whisper_tiny,
+                active_teleprompter.acquire_live_stt,
                 consumer_id,
                 allow_fallback_when_cloud=True,
+            )
+            active_engine = active_teleprompter.active_local_engine
+            local_label = _format_local_engine_label(active_engine)
+            logger.warning(
+                "Gemini Live teleprompter failed (%s); latching session to %s.",
+                exc,
+                local_label,
             )
             _ensure_local_worker()
             await _safe_send(
                 {
                     "type": "notice",
                     "code": "cloud_fallback_local",
+                    "engine": active_engine,
                     "message": (
-                        f"Gemini Live unavailable ({exc}); switched this session to local whisper-tiny."
+                        f"Gemini Live unavailable ({exc}); switched this session to {local_label}."
                     ),
                 }
             )
             await _safe_send(
                 {
                     "type": "status",
-                    "engine": "local-whisper-tiny",
+                    "engine": active_engine,
                     "state": "ready" if acquired else "unavailable",
                 }
             )
 
         async def _on_cloud_transcript(text: str, is_final: bool) -> None:
-            if not fallback_latched:
-                await _process_and_send_cue(text, "gemini-live", is_final=is_final)
+            if fallback_latched:
+                return
+            if manual_jump_ts > 0.0 and (time.monotonic() - manual_jump_ts) < 0.9:
+                return
+            await _process_and_send_cue(text, "gemini-live", is_final=is_final)
 
         async def _on_cloud_error(exc: Exception) -> None:
             settings = config.load_settings(include_model_status=False)
@@ -1670,8 +1729,15 @@ def create_app(
                         ]
                         language = str(data.get("language") or "en")
                         start_idx = int(data.get("current_index") or 0)
+                        raw_tracking_mode = str(data.get("tracking_mode") or "presentation")
+                        tracking_mode: TrackingMode = (
+                            "strict_lock" if raw_tracking_mode == "strict_lock" else "presentation"
+                        )
                         matcher = ForgivingTeleprompterMatcher(
-                            sentences, language=language, current_index=start_idx
+                            sentences,
+                            language=language,
+                            current_index=start_idx,
+                            tracking_mode=tracking_mode,
                         )
                         raw_override = data.get("provider_override")
                         provider_override = str(raw_override) if raw_override else None
@@ -1699,25 +1765,32 @@ def create_app(
                         auto_fallback = bool(settings.get("auto_fallback_to_local", True))
 
                         if route.provider == "local":
-                            active_engine = "local-whisper-tiny"
+                            allow_local_fallback = True
                             acquired = await asyncio.to_thread(
-                                active_teleprompter.acquire_whisper_tiny,
+                                active_teleprompter.acquire_live_stt,
                                 consumer_id,
                                 allow_fallback_when_cloud=True,
                             )
+                            active_engine = active_teleprompter.active_local_engine
                             _ensure_local_worker()
                             await _safe_send(
-                                {
-                                    "type": "cue",
-                                    "current_index": matcher.current_index,
-                                    "next_index": matcher.next_index,
-                                    "matched_text": sentences[matcher.current_index] if sentences else "",
-                                    "confidence": 1.0,
-                                    "off_script": False,
-                                    "is_final": True,
-                                    "heard_text": "",
-                                    "tracker_engine": active_engine,
-                                }
+                                _build_cue_payload(
+                                    TeleprompterCue(
+                                        current_index=matcher.current_index,
+                                        next_index=matcher.next_index,
+                                        matched_text=(
+                                            sentences[matcher.current_index] if sentences else ""
+                                        ),
+                                        confidence=1.0,
+                                        off_script=False,
+                                        tracking_state=matcher.tracking_state,
+                                        jumped_from=None,
+                                        jump_epoch=matcher.jump_epoch,
+                                    ),
+                                    is_final=True,
+                                    heard_text="",
+                                    tracker_engine=active_engine,
+                                )
                             )
                             await _safe_send(
                                 {
@@ -1738,17 +1811,23 @@ def create_app(
                                 await session.connect()
                                 cloud_session = session
                                 await _safe_send(
-                                    {
-                                        "type": "cue",
-                                        "current_index": matcher.current_index,
-                                        "next_index": matcher.next_index,
-                                        "matched_text": sentences[matcher.current_index] if sentences else "",
-                                        "confidence": 1.0,
-                                        "off_script": False,
-                                        "is_final": True,
-                                        "heard_text": "",
-                                        "tracker_engine": active_engine,
-                                    }
+                                    _build_cue_payload(
+                                        TeleprompterCue(
+                                            current_index=matcher.current_index,
+                                            next_index=matcher.next_index,
+                                            matched_text=(
+                                                sentences[matcher.current_index] if sentences else ""
+                                            ),
+                                            confidence=1.0,
+                                            off_script=False,
+                                            tracking_state=matcher.tracking_state,
+                                            jumped_from=None,
+                                            jump_epoch=matcher.jump_epoch,
+                                        ),
+                                        is_final=True,
+                                        heard_text="",
+                                        tracker_engine=active_engine,
+                                    )
                                 )
                                 await _safe_send(
                                     {
@@ -1761,17 +1840,25 @@ def create_app(
                                 if auto_fallback:
                                     await _latch_cloud_fallback(exc)
                                     await _safe_send(
-                                        {
-                                            "type": "cue",
-                                            "current_index": matcher.current_index,
-                                            "next_index": matcher.next_index,
-                                            "matched_text": sentences[matcher.current_index] if sentences else "",
-                                            "confidence": 1.0,
-                                            "off_script": False,
-                                            "is_final": True,
-                                            "heard_text": "",
-                                            "tracker_engine": active_engine,
-                                        }
+                                        _build_cue_payload(
+                                            TeleprompterCue(
+                                                current_index=matcher.current_index,
+                                                next_index=matcher.next_index,
+                                                matched_text=(
+                                                    sentences[matcher.current_index]
+                                                    if sentences
+                                                    else ""
+                                                ),
+                                                confidence=1.0,
+                                                off_script=False,
+                                                tracking_state=matcher.tracking_state,
+                                                jumped_from=None,
+                                                jump_epoch=matcher.jump_epoch,
+                                            ),
+                                            is_final=True,
+                                            heard_text="",
+                                            tracker_engine=active_engine,
+                                        )
                                     )
                                 else:
                                     await _safe_send(
@@ -1789,41 +1876,93 @@ def create_app(
                                         }
                                     )
                                     await _safe_send(
-                                        {
-                                            "type": "cue",
-                                            "current_index": matcher.current_index,
-                                            "next_index": matcher.next_index,
-                                            "matched_text": sentences[matcher.current_index] if sentences else "",
-                                            "confidence": 1.0,
-                                            "off_script": False,
-                                            "is_final": True,
-                                            "heard_text": "",
-                                            "tracker_engine": active_engine,
-                                        }
+                                        _build_cue_payload(
+                                            TeleprompterCue(
+                                                current_index=matcher.current_index,
+                                                next_index=matcher.next_index,
+                                                matched_text=(
+                                                    sentences[matcher.current_index]
+                                                    if sentences
+                                                    else ""
+                                                ),
+                                                confidence=1.0,
+                                                off_script=False,
+                                                tracking_state=matcher.tracking_state,
+                                                jumped_from=None,
+                                                jump_epoch=matcher.jump_epoch,
+                                            ),
+                                            is_final=True,
+                                            heard_text="",
+                                            tracker_engine=active_engine,
+                                        )
                                     )
-                    elif msg_type == "jump" and matcher is not None:
-                        cue = matcher.jump(int(data.get("index") or 0))
+                    elif msg_type == "set_tracking_mode" and matcher is not None:
+                        try:
+                            matcher.set_tracking_mode(str(data.get("mode") or "presentation"))
+                        except ValueError as exc:
+                            await _safe_send(
+                                {
+                                    "type": "error",
+                                    "code": "invalid_tracking_mode",
+                                    "message": str(exc),
+                                }
+                            )
+                            continue
                         await _safe_send(
-                            {
-                                "type": "cue",
-                                **cue.to_dict(),
-                                "is_final": True,
-                                "heard_text": "",
-                                "tracker_engine": active_engine,
-                            }
+                            _build_cue_payload(
+                                TeleprompterCue(
+                                    current_index=matcher.current_index,
+                                    next_index=matcher.next_index,
+                                    matched_text=(
+                                        matcher.sentences[matcher.current_index]
+                                        if matcher.sentences
+                                        else ""
+                                    ),
+                                    confidence=1.0,
+                                    off_script=(matcher.tracking_state != "tracking"),
+                                    tracking_state=matcher.tracking_state,
+                                    jumped_from=None,
+                                    jump_epoch=matcher.jump_epoch,
+                                ),
+                                is_final=True,
+                                heard_text="",
+                                tracker_engine=active_engine,
+                            )
+                        )
+                    elif msg_type == "jump" and matcher is not None:
+                        raw_epoch = data.get("epoch")
+                        epoch_arg = (
+                            int(raw_epoch)
+                            if isinstance(raw_epoch, (int, float)) and not isinstance(raw_epoch, bool)
+                            else None
+                        )
+                        cue = matcher.jump(int(data.get("index") or 0), epoch=epoch_arg)
+                        while not local_queue.empty():
+                            try:
+                                local_queue.get_nowait()
+                                local_queue.task_done()
+                            except asyncio.QueueEmpty:
+                                break
+                        manual_jump_ts = time.monotonic()
+                        await _safe_send(
+                            _build_cue_payload(
+                                cue,
+                                is_final=True,
+                                heard_text="",
+                                tracker_engine=active_engine,
+                            )
                         )
                     elif msg_type == "transcript" and matcher is not None:
                         spoken = str(data.get("text") or "")
                         is_final = bool(data.get("is_final", True))
                         cue = matcher.process_transcript(spoken, is_final=is_final)
                         await _safe_send(
-                            {
-                                "type": "cue",
-                                **cue.to_dict(),
-                                "is_final": is_final,
-                                "heard_text": spoken.strip(),
-                                "tracker_engine": "browser-speech",
-                            }
+                            _build_cue_payload(
+                                cue,
+                                is_final=is_final,
+                                heard_text=spoken.strip(),
+                                tracker_engine="browser-speech",
+                            )
                         )
                     elif msg_type == "flush":
                         if cloud_session is not None and not fallback_latched:
@@ -1898,7 +2037,7 @@ def create_app(
                     await cloud_session.close()
                 except Exception:
                     pass
-            active_teleprompter.release_whisper_tiny(consumer_id)
+            active_teleprompter.release_live_stt(consumer_id)
 
     # --- Static Frontend Bundle Serving (Single Port 8810) ---
 

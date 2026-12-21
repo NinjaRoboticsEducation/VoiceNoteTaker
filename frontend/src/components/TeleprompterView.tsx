@@ -93,6 +93,8 @@ interface TeleprompterViewProps {
 }
 
 type PromptTheme = 'navy' | 'contrast' | 'warm' | 'seafoam';
+type TrackingState = 'tracking' | 'off_script' | 'relocking';
+type TrackingMode = 'presentation' | 'strict_lock';
 
 function splitSentencesLocal(text: string): TeleprompterSentence[] {
   const cleaned = text.replace(/^---[\s\S]*?---\s*/m, '').trim();
@@ -111,6 +113,14 @@ function splitSentencesLocal(text: string): TeleprompterSentence[] {
   return rawParts.map((t, index) => ({ index, text: t }));
 }
 
+function toLiveAudioMode(engine: string): LiveAudioMode | null {
+  const norm = engine.toLowerCase();
+  if (norm.includes('gemini')) return 'gemini-live';
+  if (norm.includes('sensevoice')) return 'local-sensevoice';
+  if (norm.includes('whisper')) return 'local-whisper-tiny';
+  return null;
+}
+
 function formatTrackerEngineLabel(
   engine: string,
   t: (key: string) => string,
@@ -118,6 +128,7 @@ function formatTrackerEngineLabel(
   const norm = engine.toLowerCase();
   if (norm.includes('gemini')) return t('teleprompter.engineGeminiLive');
   if (norm.includes('speech')) return t('teleprompter.engineWebSpeech');
+  if (norm.includes('sensevoice')) return t('teleprompter.engineLocalSenseVoice');
   return t('teleprompter.engineLocalWhisper');
 }
 
@@ -141,7 +152,7 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
   const [currentIndex, setCurrentIndex] = useState(0);
   const [nextIndex, setNextIndex] = useState(1);
   const [engineName, setEngineName] = useState(
-    preferCloudLive ? 'gemini_live' : 'local_whisper_tiny',
+    preferCloudLive ? 'gemini_live' : 'local-sensevoice',
   );
   // Default Local mode to offline whisper-tiny (privacy-safe); Web Speech API is explicit opt-in
   const [localInputMode, setLocalInputMode] = useState<'speech_api' | 'whisper_pcm'>('whisper_pcm');
@@ -155,6 +166,12 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
   const [isSpeechDetected, setIsSpeechDetected] = useState(false);
   const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
   const [isListening, setIsListening] = useState(false);
+  const [trackingState, setTrackingState] = useState<TrackingState>('tracking');
+  const [trackingMode, setTrackingMode] = useState<TrackingMode>('presentation');
+  const [undoJumpTarget, setUndoJumpTarget] = useState<{
+    fromIndex: number;
+    toIndex: number;
+  } | null>(null);
   const [showControls, setShowControls] = useState(true);
 
   // Readability controls
@@ -172,7 +189,7 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
   const usingSpeechApiRef = useRef(false);
   const tapRef = useRef<LiveAudioTapHandle | null>(null);
   const activeModeRef = useRef<LiveAudioMode>(
-    preferCloudLive ? 'gemini-live' : 'local-whisper-tiny',
+    preferCloudLive ? 'gemini-live' : 'local-sensevoice',
   );
   const lastLevelUpdateRef = useRef(0);
   const trackerStatusRef = useRef<'idle' | 'warming' | 'listening' | 'error'>('idle');
@@ -181,6 +198,16 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const activeLineRef = useRef<HTMLButtonElement | null>(null);
   const autoScrollTimerRef = useRef<number | null>(null);
+  const jumpEpochRef = useRef(0);
+  const undoTimerRef = useRef<number | null>(null);
+
+  const clearUndoJump = useCallback(() => {
+    if (undoTimerRef.current !== null) {
+      window.clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
+    setUndoJumpTarget(null);
+  }, []);
 
   const language: SpeakingLanguage = target?.language ?? 'en';
 
@@ -197,6 +224,9 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
     setTrackerError(null);
     setTrackerStatus('idle');
     setTrackerStatusMessage(null);
+    setTrackingState('tracking');
+    clearUndoJump();
+    jumpEpochRef.current = 0;
 
     let cancelled = false;
     apiClient
@@ -221,7 +251,7 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
       cancelled = true;
       apiClient.stopTeleprompter().catch(() => {});
     };
-  }, [target]);
+  }, [clearUndoJump, target]);
 
   const stopSpeechRecognition = useCallback(() => {
     usingSpeechApiRef.current = false;
@@ -292,6 +322,7 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
     return () => {
       stopVoiceTracking();
       if (autoScrollTimerRef.current) window.clearInterval(autoScrollTimerRef.current);
+      if (undoTimerRef.current !== null) window.clearTimeout(undoTimerRef.current);
     };
   }, [stopVoiceTracking]);
 
@@ -452,6 +483,8 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
     setInterimHeardText('');
     setTrackerStatus('warming');
     setTrackerStatusMessage(null);
+    setTrackingState('tracking');
+    clearUndoJump();
     try {
       const ws = new WebSocket(apiClient.getTeleprompterWsUrl());
       wsRef.current = ws;
@@ -464,6 +497,7 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
             sentences: sentences.map((s) => s.text),
             language,
             current_index: currentIndex,
+            tracking_mode: trackingMode,
           }),
         );
       };
@@ -472,9 +506,41 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
         try {
           const msg = JSON.parse(String(event.data)) as TeleprompterWsMessage;
           if (msg.type === 'cue') {
+            if (typeof msg.jump_epoch === 'number' && msg.jump_epoch < jumpEpochRef.current) {
+              return;
+            }
+            if (typeof msg.jump_epoch === 'number') {
+              jumpEpochRef.current = Math.max(jumpEpochRef.current, msg.jump_epoch);
+            }
             setCurrentIndex(msg.current_index);
             setNextIndex(msg.next_index);
-            if (msg.tracker_engine) setEngineName(msg.tracker_engine);
+            setTrackingState(
+              msg.tracking_state ?? (msg.off_script ? 'off_script' : 'tracking'),
+            );
+            if (msg.tracking_mode === 'presentation' || msg.tracking_mode === 'strict_lock') {
+              setTrackingMode(msg.tracking_mode);
+            }
+            if (typeof msg.jumped_from === 'number' && msg.jumped_from !== msg.current_index) {
+              if (undoTimerRef.current !== null) {
+                window.clearTimeout(undoTimerRef.current);
+              }
+              setUndoJumpTarget({
+                fromIndex: msg.jumped_from,
+                toIndex: msg.current_index,
+              });
+              undoTimerRef.current = window.setTimeout(() => {
+                undoTimerRef.current = null;
+                setUndoJumpTarget(null);
+              }, 6000);
+            }
+            if (msg.tracker_engine) {
+              setEngineName(msg.tracker_engine);
+              const nextMode = toLiveAudioMode(msg.tracker_engine);
+              if (nextMode) {
+                activeModeRef.current = nextMode;
+                tapRef.current?.setMode(nextMode);
+              }
+            }
             setTrackerStatus('listening');
             setTrackerError(null);
             if (msg.heard_text) {
@@ -486,9 +552,24 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
               }
             }
           } else if (msg.type === 'status') {
-            if (msg.engine) setEngineName(msg.engine);
+            if (msg.tracking_mode === 'presentation' || msg.tracking_mode === 'strict_lock') {
+              setTrackingMode(msg.tracking_mode);
+            }
+            if (msg.engine) {
+              setEngineName(msg.engine);
+              const nextMode = toLiveAudioMode(msg.engine);
+              if (nextMode) {
+                activeModeRef.current = nextMode;
+                tapRef.current?.setMode(nextMode);
+              }
+            }
             if (msg.message) setTrackerStatusMessage(msg.message);
-            if (msg.state === 'warming' || msg.state === 'loading' || msg.state === 'starting') {
+            if (
+              msg.state === 'warming' ||
+              msg.state === 'warming_up' ||
+              msg.state === 'loading' ||
+              msg.state === 'starting'
+            ) {
               setTrackerStatus('warming');
             } else if (msg.state === 'listening' || msg.state === 'ready') {
               setTrackerStatus('listening');
@@ -500,9 +581,14 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
           } else if (msg.type === 'notice') {
             setFallbackNotice(msg.message || t('teleprompter.cloudFallbackNotice'));
             if (msg.code === 'cloud_fallback_local') {
-              activeModeRef.current = 'local-whisper-tiny';
-              tapRef.current?.setMode('local-whisper-tiny');
-              setEngineName('local_whisper_tiny');
+              const fallbackEng = msg.engine;
+              const fallbackMode: LiveAudioMode =
+                fallbackEng && fallbackEng.toLowerCase().includes('whisper')
+                  ? 'local-whisper-tiny'
+                  : 'local-sensevoice';
+              activeModeRef.current = fallbackMode;
+              tapRef.current?.setMode(fallbackMode);
+              setEngineName(fallbackEng || fallbackMode);
             }
           } else if (msg.type === 'error') {
             setTrackerError(msg.message || t('teleprompter.wsError'));
@@ -536,13 +622,13 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
         if (!started) {
           setFallbackNotice(t('teleprompter.webSpeechFallbackNotice'));
           setLocalInputMode('whisper_pcm');
-          setEngineName('local_whisper_tiny');
-          await startPcmStreaming(ws, 'local-whisper-tiny');
+          setEngineName('local-sensevoice');
+          await startPcmStreaming(ws, 'local-sensevoice');
         }
       } else {
-        const initialMode: LiveAudioMode = preferCloudLive ? 'gemini-live' : 'local-whisper-tiny';
+        const initialMode: LiveAudioMode = preferCloudLive ? 'gemini-live' : 'local-sensevoice';
         activeModeRef.current = initialMode;
-        setEngineName(preferCloudLive ? 'gemini_live' : 'local_whisper_tiny');
+        setEngineName(preferCloudLive ? 'gemini_live' : 'local-sensevoice');
         await startPcmStreaming(ws, initialMode);
       }
     } catch {
@@ -565,17 +651,17 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
         if (!started) {
           setFallbackNotice(t('teleprompter.webSpeechFallbackNotice'));
           setLocalInputMode('whisper_pcm');
-          setEngineName('local_whisper_tiny');
-          startPcmStreaming(ws, 'local-whisper-tiny').catch(() => {
+          setEngineName('local-sensevoice');
+          startPcmStreaming(ws, 'local-sensevoice').catch(() => {
             setTrackerError(t('teleprompter.micDenied'));
             setTrackerStatus('error');
           });
         }
       } else {
         stopSpeechRecognition();
-        setEngineName('local_whisper_tiny');
-        activeModeRef.current = 'local-whisper-tiny';
-        startPcmStreaming(ws, 'local-whisper-tiny').catch(() => {
+        setEngineName('local-sensevoice');
+        activeModeRef.current = 'local-sensevoice';
+        startPcmStreaming(ws, 'local-sensevoice').catch(() => {
           setTrackerError(t('teleprompter.micDenied'));
           setTrackerStatus('error');
         });
@@ -583,28 +669,53 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
     }
   };
 
+  const handleToggleTrackingMode = useCallback((mode: TrackingMode) => {
+    setTrackingMode(mode);
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'set_tracking_mode', mode }));
+    }
+  }, []);
+
   const jumpToLine = useCallback(
     (idx: number) => {
       const clamped = Math.max(0, Math.min(sentences.length - 1, idx));
+      jumpEpochRef.current += 1;
+      clearUndoJump();
+      setTrackingState('tracking');
       setCurrentIndex(clamped);
       setNextIndex(Math.min(sentences.length - 1, clamped + 1));
       if (wsRef.current?.readyState === WebSocket.OPEN) {
-        wsRef.current.send(JSON.stringify({ type: 'jump', index: clamped }));
+        wsRef.current.send(
+          JSON.stringify({ type: 'jump', index: clamped, epoch: jumpEpochRef.current }),
+        );
       }
     },
-    [sentences.length],
+    [clearUndoJump, sentences.length],
   );
 
-  // Keyboard shortcuts: Space/ArrowDown -> next, ArrowUp -> previous, Escape -> exit
+  // Keyboard shortcuts: Space/ArrowDown -> next, ArrowUp -> previous, Z/Backspace -> undo auto-jump, Escape -> exit
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLSelectElement ||
+        e.target instanceof HTMLTextAreaElement
+      ) {
         return;
       }
       if (e.key === 'Escape') {
         e.preventDefault();
         stopVoiceTracking();
         onExit();
+      } else if (
+        undoJumpTarget &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        (e.key === 'z' || e.key === 'Z' || e.key === 'Backspace')
+      ) {
+        e.preventDefault();
+        jumpToLine(undoJumpTarget.fromIndex);
       } else if (e.key === ' ' || e.key === 'ArrowDown') {
         e.preventDefault();
         jumpToLine(currentIndex + 1);
@@ -615,7 +726,7 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [currentIndex, jumpToLine, onExit, stopVoiceTracking]);
+  }, [currentIndex, jumpToLine, onExit, stopVoiceTracking, undoJumpTarget]);
 
   // Smooth scroll to keep next cue centered in eye-line
   useEffect(() => {
@@ -652,27 +763,36 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
           bg: 'bg-[#090c10]',
           bar: 'bg-[#141a22]',
           spoken: 'text-white/35',
-          current: 'text-white',
-          nextBg: 'bg-[#a8dadc]/20 border-l-4 border-[#a8dadc]',
-          nextText: 'text-white',
+          currentBg: 'bg-[#a8dadc]/20 border-l-4 border-[#a8dadc]',
+          currentText: 'text-white',
+          currentBadge: 'text-[#a8dadc]',
+          nextBg: 'bg-white/5',
+          nextText: 'text-white/85',
+          nextBadge: 'text-white/55',
         };
       case 'warm':
         return {
           bg: 'bg-[#1f242c]',
           bar: 'bg-[#2a313c]',
           spoken: 'text-[#fdf5eb]/35',
-          current: 'text-[#fdf5eb]',
-          nextBg: 'bg-[#f6d3a5]/15 border-l-4 border-[#f6d3a5]',
-          nextText: 'text-[#fffaf0]',
+          currentBg: 'bg-[#f6d3a5]/15 border-l-4 border-[#f6d3a5]',
+          currentText: 'text-[#fffaf0]',
+          currentBadge: 'text-[#f6d3a5]',
+          nextBg: 'bg-white/5',
+          nextText: 'text-[#fdf5eb]/85',
+          nextBadge: 'text-[#fdf5eb]/55',
         };
       case 'seafoam':
         return {
           bg: 'bg-[#132630]',
           bar: 'bg-[#1c3542]',
           spoken: 'text-[#a8dadc]/35',
-          current: 'text-[#e3f6f7]',
-          nextBg: 'bg-[#2d8b8b]/30 border-l-4 border-[#a8dadc]',
-          nextText: 'text-white',
+          currentBg: 'bg-[#2d8b8b]/30 border-l-4 border-[#a8dadc]',
+          currentText: 'text-white',
+          currentBadge: 'text-[#a8dadc]',
+          nextBg: 'bg-white/5',
+          nextText: 'text-[#e3f6f7]/85',
+          nextBadge: 'text-[#a8dadc]/60',
         };
       case 'navy':
       default:
@@ -680,9 +800,12 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
           bg: 'bg-[#1a2332]',
           bar: 'bg-[#243247]',
           spoken: 'text-[#f1faee]/35',
-          current: 'text-[#f1faee]',
-          nextBg: 'bg-[#a8dadc]/16 border-l-4 border-[#a8dadc]',
-          nextText: 'text-[#ffffff]',
+          currentBg: 'bg-[#a8dadc]/16 border-l-4 border-[#a8dadc]',
+          currentText: 'text-[#ffffff]',
+          currentBadge: 'text-[#a8dadc]',
+          nextBg: 'bg-white/5',
+          nextText: 'text-[#f1faee]/85',
+          nextBadge: 'text-[#a8dadc]/60',
         };
     }
   }, [theme]);
@@ -760,6 +883,38 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
                 : t('teleprompter.manualMode')}
             </span>
           </span>
+          {isListening && (
+            <span
+              role="status"
+              aria-live="polite"
+              data-testid="teleprompter-tracking-state"
+              className={`inline-flex items-center gap-1.5 rounded-[4px] border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                trackingState === 'off_script'
+                  ? 'border-[#b8732a]/60 bg-[#b8732a]/20 text-[#f6d3a5]'
+                  : trackingState === 'relocking'
+                    ? 'border-[#a8dadc]/50 bg-[#2d8b8b]/25 text-[#d4f1f2]'
+                    : 'border-[#2d8b8b]/60 bg-[#1a2332]/70 text-[#a8dadc]'
+              }`}
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  trackingState === 'off_script'
+                    ? 'bg-[#f6d3a5]'
+                    : trackingState === 'relocking'
+                      ? 'animate-pulse bg-[#a8dadc]'
+                      : 'bg-emerald-400'
+                }`}
+                aria-hidden="true"
+              />
+              <span>
+                {trackingState === 'off_script'
+                  ? t('teleprompter.stateOffScript')
+                  : trackingState === 'relocking'
+                    ? t('teleprompter.stateRelocking')
+                    : t('teleprompter.stateTracking')}
+              </span>
+            </span>
+          )}
           <span
             data-testid="teleprompter-engine-badge"
             className="hidden rounded-[4px] border border-white/15 bg-[#1a2332]/60 px-2 py-0.5 text-[11px] font-medium text-[#a8dadc] md:inline"
@@ -855,8 +1010,8 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
         </div>
       </div>
 
-      {/* Live Heard Snippet, Inline Error & Dismissible Fallback Notice Strip */}
-      {(heardText || interimHeardText || fallbackNotice || trackerError) && (
+      {/* Live Heard Snippet, Undo Jump Pill, Inline Error & Dismissible Fallback Notice Strip */}
+      {(heardText || interimHeardText || undoJumpTarget || fallbackNotice || trackerError) && (
         <div
           className={`flex flex-wrap items-center justify-between gap-2 border-b border-white/10 ${themeStyles.bar} px-4 py-1.5 text-xs`}
         >
@@ -877,6 +1032,37 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
               <span className="text-[#a8dadc]/85">{t('teleprompter.speechDetected')}</span>
             )}
           </div>
+          {undoJumpTarget && (
+            <div
+              role="status"
+              aria-live="polite"
+              data-testid="teleprompter-undo-jump"
+              className="inline-flex items-center gap-2 rounded-[4px] border border-[#a8dadc]/50 bg-[#2d8b8b]/30 px-2.5 py-0.5 text-[11px] font-medium text-[#f1faee]"
+            >
+              <span>
+                {t('teleprompter.jumpedToLineNotice').replace(
+                  '{to}',
+                  String(undoJumpTarget.toIndex + 1),
+                )}
+              </span>
+              <button
+                type="button"
+                onClick={() => jumpToLine(undoJumpTarget.fromIndex)}
+                className="inline-flex items-center gap-1 rounded-[3px] bg-[#a8dadc] px-2 py-0.5 text-[11px] font-semibold text-[#1a2332] hover:bg-white"
+              >
+                <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                <span>{t('teleprompter.undoJumpBtn')}</span>
+              </button>
+              <button
+                type="button"
+                onClick={clearUndoJump}
+                aria-label={t('common.dismiss')}
+                className="inline-flex h-4 w-4 items-center justify-center rounded-[3px] text-[#f1faee] hover:bg-white/15"
+              >
+                <X className="h-3 w-3" aria-hidden="true" />
+              </button>
+            </div>
+          )}
           {trackerError && (
             <div
               role="alert"
@@ -1028,6 +1214,45 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
               />
             )}
           </div>
+          <div className="col-span-2 flex flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-2.5 sm:col-span-3 lg:col-span-6">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[#a8dadc]">{t('teleprompter.trackingModeLabel')}</span>
+              <div
+                role="group"
+                aria-label={t('teleprompter.trackingModeLabel')}
+                data-testid="teleprompter-tracking-mode-toggle"
+                className="inline-flex rounded-[4px] border border-white/15 bg-[#1a2332]/80 p-0.5 text-[11px]"
+              >
+                <button
+                  type="button"
+                  aria-pressed={trackingMode === 'presentation'}
+                  onClick={() => handleToggleTrackingMode('presentation')}
+                  className={`rounded-[3px] px-2.5 py-0.5 font-medium transition-colors ${
+                    trackingMode === 'presentation'
+                      ? 'bg-[#2d8b8b] text-white'
+                      : 'text-[#a8dadc]/80 hover:text-white'
+                  }`}
+                >
+                  {t('teleprompter.modePresentationSafe')}
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={trackingMode === 'strict_lock'}
+                  onClick={() => handleToggleTrackingMode('strict_lock')}
+                  className={`rounded-[3px] px-2.5 py-0.5 font-medium transition-colors ${
+                    trackingMode === 'strict_lock'
+                      ? 'bg-[#2d8b8b] text-white'
+                      : 'text-[#a8dadc]/80 hover:text-white'
+                  }`}
+                >
+                  {t('teleprompter.modeStrictLock')}
+                </button>
+              </div>
+            </div>
+            <span className="text-[11px] text-[#a8dadc]/75">
+              {t('teleprompter.trackingModeHint')}
+            </span>
+          </div>
         </div>
       )}
 
@@ -1049,7 +1274,7 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
             return (
               <button
                 key={s.index}
-                ref={isNextCue || (isCurrent && nextIndex === currentIndex) ? activeLineRef : null}
+                ref={isCurrent ? activeLineRef : null}
                 type="button"
                 onClick={() => jumpToLine(idx)}
                 style={{
@@ -1057,17 +1282,26 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
                   lineHeight: lineSpacing,
                 }}
                 className={`block w-full rounded-[8px] px-4 py-3 text-left font-body transition-all ${
-                  isNextCue
-                    ? `${themeStyles.nextBg} ${themeStyles.nextText} font-medium`
-                    : isCurrent
-                      ? `${themeStyles.current} bg-white/5`
+                  isCurrent
+                    ? `${themeStyles.currentBg} ${themeStyles.currentText} font-medium`
+                    : isNextCue
+                      ? `${themeStyles.nextBg} ${themeStyles.nextText}`
                       : isSpoken
                         ? themeStyles.spoken
-                        : 'text-[#f1faee]/75 hover:bg-white/5'
+                        : 'text-[#f1faee]/60 hover:bg-white/5'
                 }`}
               >
+                {isCurrent && (
+                  <span
+                    className={`mb-1 block font-heading text-xs font-semibold uppercase tracking-wider ${themeStyles.currentBadge}`}
+                  >
+                    {t('teleprompter.speakingNowBadge')}
+                  </span>
+                )}
                 {isNextCue && (
-                  <span className="mb-1 block font-heading text-xs font-semibold uppercase tracking-wider text-[#a8dadc]">
+                  <span
+                    className={`mb-1 block font-heading text-xs font-medium uppercase tracking-wider ${themeStyles.nextBadge}`}
+                  >
                     {t('teleprompter.nextCueBadge')}
                   </span>
                 )}

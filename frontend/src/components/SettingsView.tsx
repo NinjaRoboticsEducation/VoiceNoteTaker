@@ -180,7 +180,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         structuring: { provider: 'local', model: localTier },
         wiki_ingest: { provider: 'local', model: localTier },
         ask_wiki: { provider: 'local', model: localTier },
-        teleprompter: { provider: 'local', model: 'whisper-tiny' },
+        teleprompter: { provider: 'local', model: 'sensevoice-small-int8' },
       });
     } else if (mode === 'cloud') {
       setTaskRouting({
@@ -307,7 +307,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       task === 'transcription'
         ? 'whisper-large-v3-turbo'
         : task === 'teleprompter'
-          ? 'whisper-tiny'
+          ? 'sensevoice-small-int8'
           : localTier;
     const defaultModel =
       provider === 'local'
@@ -418,6 +418,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <dt className="text-[#4a5b6c]">{t('settings.teleprompterWhisper')}</dt>
                 <dd className="tabular-nums font-mono text-[#1a2332]">
                   {health?.teleprompter_whisper?.url ?? 'http://127.0.0.1:18082'}
+                </dd>
+              </div>
+              <div className="flex justify-between gap-2">
+                <dt className="text-[#4a5b6c]">{t('settings.liveSttModelsLabel')}</dt>
+                <dd className="text-right text-[11px] font-medium text-[#1a2332]">
+                  {settings?.whisper_models_status?.local?.sensevoice_installed ||
+                  settings?.whisper_models_status?.echo?.sensevoice_installed ? (
+                    <span className="text-[#2d8b8b]">{t('settings.sensevoiceReadyBadge')}</span>
+                  ) : (
+                    <span className="text-[#8f5414]">{t('settings.sensevoiceFallbackNote')}</span>
+                  )}
                 </dd>
               </div>
             </dl>
@@ -598,7 +609,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     key={key}
                     className="hairline-border flex flex-col gap-2 rounded-[4px] bg-[#f1faee] p-3"
                   >
-                    <div className="text-xs font-medium text-[#1a2332]">{t(labelKey)}</div>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-xs font-medium text-[#1a2332]">{t(labelKey)}</div>
+                      {key === 'teleprompter' && route.provider === 'local' && (
+                        <span className="text-[10px] text-[#4a5b6c]">
+                          {t('settings.teleprompterLocalDefaultHint')}
+                        </span>
+                      )}
+                    </div>
                     <div className="flex gap-2">
                       <select
                         aria-label={`${t(labelKey)} provider`}

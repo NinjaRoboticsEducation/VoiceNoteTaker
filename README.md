@@ -70,7 +70,7 @@ flowchart LR
 2. **Silence-Aware Chunking & Caching** — Long takes are automatically split at natural pauses (`<= 180s` per chunk) and each transcript is saved immediately so interrupted jobs pick up right where they left off.
 3. **Stage 1: Refine** — AI transcribes your clips and removes stutters, filler words, and false starts in streaming segments while keeping your exact voice and meaning. You can edit the draft freely — even if you jump to Settings and back.
 4. **Stage 2: Structure** — Choose from 6 built-in templates (**Default Hook → Middle → Ending**, **YouTube Tutorial**, **Reporting / Asset Overview**, **Short-Form 60s**, **Storytelling**, or **Custom Outline**) or click **Manage Templates** to edit, add, and reset reusable templates stored locally in `data/templates.json`. When choosing **Custom Outline**, use the built-in format guide and **Insert Example** button to get started quickly.
-5. **Teleprompter** — Launch the distraction-free **Ocean Depths** teleprompter. Its **word-level sliding cursor** follows long sentences smoothly word-by-word, shows a live **`"Heard: ..."`** bar and active engine badge in the top bar, and recovers gracefully when you skip ahead. In **Local Mode**, it defaults to offline **`Local Whisper Tiny`** (`:18082`) for strict privacy (with browser **`Web Speech API`** available only as an explicit opt-in toggle). In **Cloud / Hybrid Mode**, it streams non-overlapping 16 kHz audio over the **Gemini Live API WebSocket** (`gemini-transcribe-live-1`), and automatically latches to local tracking if Cloud disconnects mid-session.
+5. **Teleprompter** — Launch the distraction-free **Ocean Depths** teleprompter with **Presentation-Safe Voice Tracking** (shared across both Local `SenseVoice-Small INT8` / `whisper-tiny` and Cloud `gemini-transcribe-live-1`). It holds steady during filler words or ad-libs, confirms large forward jumps or backward rewinds in two steps, includes a one-click **Undo Jump** pill (`Z` / `Backspace`), and offers a live **Strict Lock** toggle when you want forward-only line-by-line control. In **Local Mode**, it defaults to offline **`SenseVoice-Small (INT8)`** (`:18082`, with automatic fallback to `ggml-tiny.bin` if needed) for strict privacy and crisp Japanese/English/Chinese tracking (with browser **`Web Speech API`** available only as an explicit opt-in toggle). In **Cloud / Hybrid Mode**, it streams non-overlapping 16 kHz audio over the **Gemini Live API WebSocket** (`gemini-transcribe-live-1`), and automatically latches to local tracking if Cloud disconnects mid-session.
 6. **Finalize & Save** — Saves your final note as a locked, read-only Markdown file in `data/notes_wiki/raw/notes/` and automatically deletes temporary audio recordings to save disk space. Saved notes open in a built-in, XSS-safe **Markdown Reader** with a **Formatted / Raw** toggle while **Copy Script** keeps raw Markdown intact.
 7. **Manual Ingest, Delete & Ask Wiki** — Click **Ingest into Wiki** on any saved note to watch a **live streaming progress bar** as it indexes into your Personal Notes Wiki. Use **Ask Wiki** to search, remix, and click `[Title, YYYY-MM-DD]` citation pills with live retrieval/thinking progress updates, or click the trash-can icon in the left **Archive Sidebar** to delete a saved note and clean up its synced wiki files.
 
@@ -82,7 +82,7 @@ Recording in **Studio** now uses a fast, safe **two-pass workflow** so you can s
 flowchart LR
     Mic["🎙️ Microphone"] --> MR["Full Audio Recorder\n(Always Saved Decoupled)"]
     Mic --> Tap["Adaptive-VAD Live Tap\n(Pass 1: Live Speech Preview)"]
-    Tap -->|"Local Mode (Air-Gapped)"| Tiny["whisper-tiny (:18082)\nOffline CPU Burst WAV"]
+    Tap -->|"Local Mode (Air-Gapped)"| Tiny["SenseVoice-Small INT8 (:18082)\n(Fallback: whisper-tiny)"]
     Tap -->|"Cloud / Hybrid Mode"| Gem["Gemini Live WebSocket\n350 ms Non-Overlapping PCM"]
     Gem -.->|"On Error: 1-Way Fallback"| Tiny
     MR --> Choice{"Pass 2: Choose Polish Speed"}
@@ -94,8 +94,8 @@ flowchart LR
 - **Pass 2 — Choose Your Polish Path:**
   - **Polish Live Preview (Fast):** Reuses your saved (and editable) live transcript to skip batch speech-to-text (*STT*) and jump straight into AI cleanup. Any clip that doesn't have a live preview automatically falls back to batch STT.
   - **Re-Transcribe & Polish (High Accuracy):** Runs full batch transcription (`whisper-large-v3-turbo` locally or `gemini-3.5-transcribe` in Cloud) over your full audio clip for maximum accuracy before cleaning filler words.
-- **Strict Local Privacy Lock:** In **Local Mode** (or when overriding a stage to Local), Live Preview uses offline **`whisper-tiny` (`:18082`)** exclusively — **zero cloud calls** and **no browser Web Speech API** unless you explicitly opt in.
-- **One-Way Cloud → Local Fallback:** In **Cloud / Hybrid Mode**, if Gemini Live hits a quota limit, disconnect, or error mid-recording, VoiceNoteTaker switches seamlessly to local `whisper-tiny` for the rest of that recording and shows a single amber notice badge with the real reason.
+- **Strict Local Privacy Lock:** In **Local Mode** (or when overriding a stage to Local), Live Preview uses offline **`SenseVoice-Small (INT8)` (`:18082`, with `whisper-tiny` safety fallback)** exclusively — **zero cloud calls** and **no browser Web Speech API** unless you explicitly opt in. It loads on demand when you start recording or listening and exits automatically when you're done, returning **100% of its RAM (`0 MB` idle)** to your computer.
+- **One-Way Cloud → Local Fallback:** In **Cloud / Hybrid Mode**, if Gemini Live hits a quota limit, disconnect, or error mid-recording, VoiceNoteTaker switches seamlessly to local `SenseVoice-Small (INT8)` (or `whisper-tiny` if SenseVoice isn't installed) for the rest of that recording and shows a single amber notice badge with the real reason.
 
 ### Forgiving Teleprompter Voice Tracking (Adaptive-VAD)
 
@@ -106,11 +106,31 @@ Both **Studio Live Preview** and the **Teleprompter** share the same **Adaptive-
 
 | Engine | When Used | How Audio Is Sent | Privacy |
 | :--- | :--- | :--- | :--- |
-| **`Local Whisper Tiny` (`:18082`)** *(Default in Local Mode)* | Offline local tracking | Non-overlapping `1.2–2.2s` speech bursts (flushed on pause) with fast non-looping CPU flags | 100% offline, air-gapped |
+| **`Local SenseVoice-Small INT8` (`:18082`)** *(Default in Local Mode)* | Offline local tracking (auto-falls back to `whisper-tiny` if missing) | Non-overlapping `0.8–1.8s` speech bursts (flushed on `350 ms` pause) via `sherpa-onnx` INT8 (*8-bit quantized* — smaller, faster neural weights) | 100% offline, air-gapped (`0 MB` RAM when idle) |
+| **`Local Whisper Tiny` (`:18082`)** *(Safety Fallback / Rollback)* | Automatic fallback or `VOICENOTE_LIVE_STT_ENGINE=whisper-tiny` | Non-overlapping `1.2–2.2s` speech bursts (flushed on pause) with fast non-looping CPU flags | 100% offline, air-gapped |
 | **`Gemini Live` (`gemini-transcribe-live-1`)** | Cloud / Hybrid Mode | Continuous **non-overlapping 350 ms PCM** (*Pulse-Code Modulation* — raw uncompressed 16 kHz audio) frames + pause flush signal | Streams to Google Gemini (falls back one-way to Local on error) |
 | **`Browser Web Speech API`** *(Optional Opt-In)* | Manual toggle only | Handled by your browser when you explicitly switch it on | Depends on your browser vendor |
 
-- **Smarter forward tracking & skip recovery:** Minor word overlap between chunks never freezes the cursor backward, long chunks anchor on the trailing words you just spoke, and skipping ahead past a short paragraph triggers a wider forward recovery scan so tracking picks back up cleanly.
+- **Presentation-Safe Voice Tracking (Local & Cloud):** Whether you use **Local Mode** (`SenseVoice-Small INT8` / `whisper-tiny`) or **Cloud Mode** (`gemini-transcribe-live-1`), the Teleprompter focuses on the **meaningful topic words** you actually say instead of filler words or particles (`um`, `the`, `and`, `えーと`, `の`, `です`, `嗯`, `的`, etc.). Tentative (*interim*) guesses in Cloud Mode never move your script until a phrase is finalized.
+
+```mermaid
+flowchart LR
+    Speak["🎙️ You Speak\n(Local or Cloud STT)"] --> Match{"Matches Script\nTopic Words?"}
+    Match -->|"Next Line (+0 / +1)"| Track["✓ Tracking\n(Smooth Advance)"]
+    Match -->|"Off-Script / Filler / Ad-Lib"| Hold["⏸ Off-Script — Holding\n(Screen Stays Put)"]
+    Match -->|"Far Forward (+3+) or Earlier Line"| Relock["◎ Re-locking...\n(Step 1: Holds Still)"]
+    Relock -->|"Next Line Confirms"| Jump["↷ Jump Committed\n(Shows Undo Jump Pill)"]
+    Jump -->|"Click Undo / Z / Backspace"| Undo["↩ Back to Previous Line"]
+```
+
+| Safety Feature | What You See on Screen | Why It Helps Presenters |
+| :--- | :--- | :--- |
+| **Calm 3-State Status Pill** | `Tracking` · `Off-Script — Holding` · `Re-locking...` | Lets you tell at a glance whether the teleprompter is locked on, calmly waiting through an ad-lib, or confirming a jump. |
+| **Ad-Lib Holding** | Stays gently on your current line | Coughs, filler words, jokes, or audience tangents won't yank the script away. After two off-script phrases, old tangent words are cleared so returning to the script snaps back cleanly. |
+| **2-Step Propose → Confirm Jump** | `Re-locking...` on first match, jumps on second | Protects against accidental jumps from a single random word match — **and** lets you self-recover **backward** if you repeat an earlier section of your talk. |
+| **One-Click Undo Jump** | Floating **Undo Jump** pill (auto-hides after 6s) | Made a jump you didn't want? Click **Undo Jump** (or press `Z` / `Backspace` while the pill is visible) to return to where you were. |
+| **Presentation Safe vs. Strict Lock** | Live mode toggle inside Teleprompter controls | **Presentation Safe** (default) allows confident `+2` skips and confirmed jumps/rewinds. **Strict Lock** allows only line-by-line `+0`/`+1` progress — ideal for formal speeches where auto-jumping is never desired. |
+| **Manual Jump Protection** | Instant jump via click or Up/Down arrows | Clicking a line clears stale audio still waiting in the queue and briefly ignores trailing old words (`0.9s` in Cloud Mode) so the cursor never snaps back. |
 
 ### Why VoiceNoteTaker is Different
 
@@ -138,9 +158,14 @@ VoiceNoteTaker is tuned to run comfortably on a **16 GB Intel Core i5 Mac Mini /
 | **32 GB+** (Mac Studio / Pro Workstation) | `qwen3.5-27b-q4_k_m` | `Qwen3.5-27B-Q4_K_M.gguf` | ~15.59 GiB |
 | **32 GB+** (High-end MoE) | `qwen3.5-35b-a3b-q4_k_m` | `Qwen3.5-35B-A3B-Q4_K_M.gguf` | ~20.50 GiB |
 
-Plus local Whisper speech models:
-- **Studio Transcription:** `ggml-large-v3-turbo.bin` (~1.51 GiB)
-- **Live Teleprompter Alignment:** `ggml-tiny.bin` (~75 MiB, launched on-demand only while the teleprompter is active)
+Plus local speech-to-text (*STT*) models:
+- **Pass 2 Studio Transcription (High Accuracy):** `ggml-large-v3-turbo.bin` (~1.51 GiB) on `:18081` — used when you click **Re-Transcribe & Polish**.
+- **Pass 1 Live Preview & Teleprompter (Primary):** `models/sensevoice-small-int8/` (~228.5 MiB extracted: `model.int8.onnx` + `tokens.txt`) on `:18082` — powered by `sherpa-onnx` (**2×+ faster** than `whisper-tiny` with much cleaner Japanese, English, Chinese, Korean, and Cantonese recognition). Uses **`~600–632 MB` active RAM** during a session and drops back to **`0 MB` idle** as soon as you stop recording or close the Teleprompter.
+- **Pass 1 Live Preview & Teleprompter (Fallback):** `ggml-tiny.bin` (~74 MiB) — kept automatically as a safety fallback and instant rollback target.
+
+> [!IMPORTANT]
+> **Need to roll back to `whisper-tiny`?**
+> Set `VOICENOTE_LIVE_STT_ENGINE=whisper-tiny` before running `./start.sh` to force the legacy `whisper-tiny` engine on `:18082` without deleting any downloaded models.
 
 ### CPU-Tuned Defaults for Intel Macs & PCs
 
@@ -255,7 +280,7 @@ flowchart TD
 | **VoiceNoteTaker Web App & API** | `127.0.0.1:8810` | Dedicated port (single-port FastAPI + React UI). |
 | **Local LLM (`llama-server`)** | `127.0.0.1:8080` | Reuses healthy or loading Qwen3.5 on `:8080` read-only (waits up to `240s` for `503`); falls back to probing/launching `:18080` if `:8080` is occupied by a foreign app. |
 | **Studio Whisper (`whisper-server`)** | `127.0.0.1:18081` | Reuses `:8081` read-only if healthy; otherwise launches VoiceNoteTaker's own Whisper on `:18081`. |
-| **Teleprompter Whisper** | `127.0.0.1:18082` | Starts on-demand with `ggml-tiny.bin` (~75 MiB) only while teleprompter listening is active. |
+| **Live STT Worker (`SenseVoice-Small` / `whisper-tiny`)** | `127.0.0.1:18082` | Starts on-demand only while Studio Live Preview or Teleprompter is active (ref-counted leases); exits immediately when idle to return **100% of RAM (`0 MB`)** to the OS. Uses `sensevoice-small-int8/` (~228.5 MiB) by default with `ggml-tiny.bin` (~74 MiB) fallback. |
 
 - **Selected model survives restarts:** `start.sh` reads `local_llm_tier` from `data/settings.json` and passes `--model "$LOCAL_TIER"` directly to `scripts/start_llama.sh`.
 - **Automatic alias binding:** The backend inspects `/v1/models` on the active server (`:8080` or `:18080`) so it works seamlessly whether the server exposes `qwen3.5-9b` (EchoLearning) or `qwen3.5-9b-q6_k` (VoiceNoteTaker).
@@ -294,14 +319,14 @@ Right next to the **Refine (Stage 1)** and **Structure (Stage 2)** buttons in **
 
 ### Per-Task Model Routing (6 Tasks)
 
-In **Settings → Per-Task Model Routing**, changing any single task dropdown automatically flips your mode to **Hybrid** and sets the right local default (`whisper-large-v3-turbo` for **Transcription**, `whisper-tiny` for **Teleprompter**, and your selected `local_llm_tier` for the 4 text LLM tasks):
+In **Settings → Per-Task Model Routing**, changing any single task dropdown automatically flips your mode to **Hybrid** and sets the right local default (`whisper-large-v3-turbo` for **Transcription**, `sensevoice-small-int8` with `whisper-tiny` fallback for **Teleprompter**, and your selected `local_llm_tier` for the 4 text LLM tasks):
 
 1. **Transcription** (`whisper-large-v3-turbo` or `gemini-3.5-transcribe`)
 2. **Stage 1 Cleanup** (`Qwen3.5-9B` or `gemini-4-hydrogen` / `gemini-3.1-flash-lite`)
 3. **Stage 2 Structuring** (`Qwen3.5-9B` or `gemini-4-hydrogen` / `gemini-2.5-pro`)
 4. **Manual Wiki Ingest** (`Qwen3.5-9B` or `gemini-4-hydrogen` / `gemini-3.1-flash-lite`)
 5. **Ask Wiki & Remix** (`Qwen3.5-9B` or `gemini-4-hydrogen` / `gemini-2.5-pro`)
-6. **Teleprompter Alignment** (`whisper-tiny` / Browser Web Speech API or `gemini-transcribe-live-1` / `gemini-3.5-transcribe-live`)
+6. **Teleprompter Alignment** (`sensevoice-small-int8` / `whisper-tiny` / Browser Web Speech API or `gemini-transcribe-live-1` / `gemini-3.5-transcribe-live`)
 
 *(Deprecated `gemini-2.5-flash` / `gemini-2.5-flash-live` models have been removed from the selector.)*
 
@@ -510,7 +535,7 @@ Key endpoints used by the Studio Live Preview, Teleprompter, and Two-Pass Polish
 | :--- | :--- | :--- |
 | `GET` | `/api/health` | Service readiness status (includes `studio_live_ws: true` so the UI detects outdated backends cleanly). |
 | `WS` | `/ws/studio/live-transcribe` | Persistent two-way WebSocket (*WS*) for Studio **Pass 1 Live Speech Preview** (`status`, `transcript` with `is_final`, `notice`, `flush`/`flushed`, `error`). |
-| `WS` | `/ws/teleprompter` | Persistent two-way WebSocket for **Teleprompter Voice Tracking** (shares the same non-blocking queue, ref-counted `:18082` lease, `flush`/`flushed`, and Cloud → Local fallback latch). |
+| `WS` | `/ws/teleprompter` | Persistent two-way WebSocket for **Teleprompter Voice Tracking** (supports `tracking_mode` on `init`, live `set_tracking_mode`, manual `jump` with `epoch`, in-flight stale decode/cue protection, and `"cue"` payloads carrying `tracking_state`, `jumped_from`, `jump_epoch`, and `tracking_mode`). |
 | `POST` | `/api/drafts/{draft_id}/clips` | Uploads a recorded audio clip; accepts optional `live_transcript` form field from Pass 1. |
 | `PATCH` | `/api/drafts/{draft_id}/clips/{clip_id}` | Updates a clip's saved `live_transcript` inline before running Stage 1 polish. |
 | `POST` | `/api/drafts/{draft_id}/refine` | Runs Stage 1 **Refine**; accepts `transcription_source: "high_accuracy" \| "live_preview"` (default `"high_accuracy"`). |
@@ -522,7 +547,8 @@ Key endpoints used by the Studio Live Preview, Teleprompter, and Two-Pass Polish
 | :--- | :--- |
 | **"Preview unavailable" / WebSocket `403` after git rollback or update** | Your browser may be loading an outdated `frontend/dist/` bundle that doesn't match the running backend. Rebuild and restart: `cd frontend && npm run build && cd .. && ./stop.sh && ./start.sh`. |
 | **Top bar says "Local AI Loading..."** | Normal on cold start — a 7 GB GGUF model can take 1–5 minutes to load on CPU. Wait for the pill to turn green before clicking Refine. |
-| **Live Preview or Teleprompter feels slow during Local AI loading** | `whisper-tiny` (`:18082`) is tuned to use fast non-looping CPU flags (up to 4 threads on a 6-core CPU) so it doesn't starve `llama-server`. Performance settles quickly once the main LLM finishes loading into RAM. |
+| **Live Preview or Teleprompter feels slow during Local AI loading** | The on-demand live STT worker on `:18082` (`SenseVoice-Small INT8` by default, or `whisper-tiny` fallback) caps CPU usage to 4 threads on a 6-core CPU so it doesn't starve `llama-server`. Expect a one-time `~3.1–3.5s` cold start per session; each utterance then finishes in `~0.17–0.22s`. |
+| **Want to switch back to `whisper-tiny` for live tracking** | Set `VOICENOTE_LIVE_STT_ENGINE=whisper-tiny` before running `./start.sh`. Your `ggml-tiny.bin` fallback stays intact so rollback is instant and requires no re-download. |
 | **Hot or sensitive microphone never seems to pause** | VoiceNoteTaker uses **Adaptive-VAD** to auto-calibrate your room noise floor. Speak normally for a moment after hitting Record and leave a brief pause (`~0.5–0.9s`) between phrases; lowering OS input gain slightly also helps prevent clipping. |
 | **Gemini hit quota (`429`) or fell back to Local** | You'll see an amber notice banner while Local AI finishes the step. Switch to **Smart Hybrid** (Local Whisper STT + Cloud LLM) to cut Gemini token usage by ~98%. |
 | **Recording stopped automatically at `05:00`** | That's the **Gemini Free-Tier guardrail** protecting your clip from failing upload. Click **Record Another Clip** to continue, or switch to Local / Smart Hybrid for unlimited continuous recording. |
@@ -530,6 +556,7 @@ Key endpoints used by the Studio Live Preview, Teleprompter, and Two-Pass Polish
 | **Local LLM says "Offline" in Health** | Make sure `Qwen3.5-9B-Q6_K.gguf` is in `models/` (or enable shared EchoLearning models in Settings) and run `./start.sh`. |
 | **Recent Saved Notes looks empty after restart** | Wait a moment for the automatic retry banner, or click the **Refresh** button next to **Recent Saved Notes**. |
 | **Microphone permission blocked** | Allow microphone access for `http://127.0.0.1:8810` in your browser site settings. |
-| **Teleprompter doesn't advance** | Check the top-bar engine badge and live **`"Heard: ..."`** bar. In Local Mode it defaults to offline **`Local Whisper Tiny`** (confirm `ggml-tiny.bin` is downloaded), or opt in to **Browser Web Speech API** / use **Up/Down arrow keys** or click any sentence to jump manually. |
+| **Teleprompter shows `Off-Script — Holding` or `Re-locking...`** | Normal! It holds steady during filler words or ad-libs (`Off-Script — Holding`) and waits for a second matching sentence before jumping (`Re-locking...`). Press **`Z` / `Backspace`** (or click **Undo Jump**) to revert an unwanted jump, or switch the controls toggle to **Strict Lock** for forward-only (`+0`/`+1`) speeches. |
+| **Teleprompter doesn't advance** | Check the top-bar engine badge and live **`"Heard: ..."`** bar. In Local Mode it defaults to offline **`SenseVoice-Small INT8`** (with automatic `whisper-tiny` fallback if `models/sensevoice-small-int8/` isn't installed yet), or opt in to **Browser Web Speech API** / use **Up/Down arrow keys** or click any sentence to jump manually. |
 | **Teleprompter switched from Cloud to Local mid-session** | That's the **session-level fallback latch** keeping your read uninterrupted when Gemini Live disconnects or hits quota. It stays on local tracking for the rest of the session instead of repeatedly retrying Cloud. |
 | **Wiki health check shows warnings** | Open **Settings → Run Wiki Maintenance** to run safe index and link checks. |

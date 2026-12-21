@@ -75,6 +75,8 @@ export interface HealthStatus {
   teleprompter_whisper: {
     status: ServiceHealthState;
     url: string;
+    engine?: string;
+    available_local_engine?: string;
   };
   cloud: {
     configured: boolean;
@@ -102,8 +104,8 @@ export interface LocalModelOption {
 }
 
 export interface WhisperModelsStatus {
-  local: { large_installed: boolean; tiny_installed: boolean };
-  echo: { large_installed: boolean; tiny_installed: boolean };
+  local: { large_installed: boolean; tiny_installed: boolean; sensevoice_installed?: boolean };
+  echo: { large_installed: boolean; tiny_installed: boolean; sensevoice_installed?: boolean };
 }
 
 export interface AppSettings {
@@ -397,12 +399,17 @@ export interface TeleprompterCueMessage {
   heard_text?: string;
   tracker_engine?: string;
   is_final?: boolean;
+  tracking_state?: 'tracking' | 'off_script' | 'relocking';
+  jumped_from?: number | null;
+  jump_epoch?: number;
+  tracking_mode?: 'presentation' | 'strict_lock';
 }
 
 export interface TeleprompterNoticeMessage {
   type: 'notice';
   code: string;
   message: string;
+  engine?: string;
 }
 
 export interface TeleprompterStatusMessage {
@@ -410,6 +417,7 @@ export interface TeleprompterStatusMessage {
   state?: string;
   engine?: string;
   message?: string;
+  tracking_mode?: 'presentation' | 'strict_lock';
 }
 
 export interface TeleprompterFlushedMessage {

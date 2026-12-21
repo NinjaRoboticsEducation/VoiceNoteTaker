@@ -18,12 +18,12 @@ terminate_pid() {
 }
 
 stopped=false
-for pf in "$PIDS_DIR/app.pid" "$PIDS_DIR/whisper_tiny.pid" "$PIDS_DIR/whisper.pid" "$PIDS_DIR/llama.pid"; do
+for pf in "$PIDS_DIR/app.pid" "$PIDS_DIR/live_stt.pid" "$PIDS_DIR/whisper_tiny.pid" "$PIDS_DIR/whisper.pid" "$PIDS_DIR/llama.pid"; do
   if [[ -f "$pf" ]]; then
     pid="$(head -n 1 "$pf" 2>/dev/null | tr -d '[:space:]' || true)"
     if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null; then
       cmd="$(ps -ww -p "$pid" -o command= 2>/dev/null || true)"
-      if [[ "$cmd" == *"$PROJECT_ROOT"* || "$cmd" == *voicenotetaker* || "$cmd" == *llama-server* || "$cmd" == *whisper-server* ]]; then
+      if [[ "$cmd" == *"$PROJECT_ROOT"* || "$cmd" == *voicenotetaker* || "$cmd" == *llama-server* || "$cmd" == *whisper-server* || "$cmd" == *sensevoice_worker* ]]; then
         terminate_pid "$pid"
         stopped=true
       fi

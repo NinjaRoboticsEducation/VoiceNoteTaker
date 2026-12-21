@@ -72,25 +72,20 @@ def test_word_level_matcher_long_sentence_incremental_and_cjk() -> None:
         "light sits forty five degrees off",
         "axis and keep your dynamic microphone",
     ]
-    # First 4 chunks (< 70% of 35 words): stays on sentence 0 while advancing cursor smoothly
+    # First 5 chunks (reaches word ~30 of 38, ~79%): stays on sentence 0 while advancing cursor smoothly
     prev_cursor = 0
-    for chunk in chunks[:4]:
+    for chunk in chunks:
         cue = matcher.process_transcript(chunk)
         assert cue.off_script is False
         assert cue.current_index == 0
         assert matcher.token_cursor > prev_cursor
         prev_cursor = matcher.token_cursor
 
-    # Chunk 5 crosses 70% (reaches word ~30 of 35) -> smoothly advances cue to sentence 1
-    cue_advance = matcher.process_transcript(chunks[4])
-    assert cue_advance.off_script is False
-    assert cue_advance.current_index == 1
-    assert cue_advance.next_index == 1
-
-    # Finishing the tail of sentence 0 stays calmly on sentence 1 (forward-only, not off-script)
+    # Finishing the final words of sentence 0 advances smoothly to sentence 1
     cue_tail = matcher.process_transcript("close so room echo stays minimal during recording")
     assert cue_tail.off_script is False
     assert cue_tail.current_index == 1
+    assert cue_tail.next_index == 1
 
     # Tangent ignored
     tangent = matcher.process_transcript("sorry my dog just barked outside")
@@ -201,6 +196,7 @@ def test_ws_teleprompter_cloud_live_session_fallback_latching(
     data_dir.mkdir()
     monkeypatch.setenv("VOICENOTE_DATA_DIR", str(data_dir))
     monkeypatch.setenv("VOICENOTE_PIDS_DIR", str(tmp_path / ".pids"))
+    monkeypatch.setenv("VOICENOTE_LIVE_STT_ENGINE", "whisper-tiny")
     monkeypatch.setenv("GEMINI_API_KEY", "test-fake-gemini-key-1234567890")
     config.save_settings(
         {
@@ -238,7 +234,7 @@ def test_ws_teleprompter_cloud_live_session_fallback_latching(
 
     monkeypatch.setattr(engine, "create_cloud_live_session", _fake_create_cloud)
     monkeypatch.setattr(engine, "transcribe_local_chunk", _fake_local_chunk)
-    monkeypatch.setattr(engine, "is_whisper_tiny_running", lambda: True)
+    monkeypatch.setattr(engine, "is_live_stt_running", lambda: True)
 
     app = create_app(router=router, wiki_service=wiki_svc, teleprompter_engine=engine)
     wav = _make_wav_16k(800)
