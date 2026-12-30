@@ -168,10 +168,10 @@ async def test_multi_clip_pause_resume_and_reload_recovery(
     )
     note = result["note"]
     assert note["ingestion_status"] == "not_ingested"
-    assert note["locked"] is True
+    assert note["locked"] is False
     assert result["deleted_audio_bytes"] > 0
     assert not tmp_audio_dir.exists()
 
     saved_file = data_dir / "notes_wiki" / "raw" / "notes" / f"{note['id']}.md"
     assert saved_file.is_file()
-    assert stat.S_IMODE(saved_file.stat().st_mode) == 0o444
+    assert stat.S_IMODE(saved_file.stat().st_mode) == 0o644

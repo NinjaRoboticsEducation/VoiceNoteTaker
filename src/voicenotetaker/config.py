@@ -12,6 +12,7 @@ import socket
 import subprocess
 import uuid
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
@@ -745,6 +746,7 @@ def save_settings(patch: dict[str, Any]) -> dict[str, Any]:
 # --- Hardware, Port, and Owned PID Helpers ---
 
 
+@lru_cache(maxsize=1)
 def _detect_ram_gb() -> int:
     system = platform.system()
     if system == "Darwin":
@@ -785,6 +787,7 @@ def _detect_ram_gb() -> int:
     return 16
 
 
+@lru_cache(maxsize=1)
 def _detect_cpu_brand() -> str:
     if platform.system() == "Darwin":
         try:
@@ -798,6 +801,7 @@ def _detect_cpu_brand() -> str:
     return platform.processor() or platform.machine() or "CPU"
 
 
+@lru_cache(maxsize=1)
 def _detect_physical_cores() -> int:
     if platform.system() == "Darwin":
         try:

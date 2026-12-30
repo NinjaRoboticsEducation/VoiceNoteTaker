@@ -480,7 +480,12 @@ export const App: React.FC = () => {
               }}
               onNoteUpdated={(updated) => {
                 setSelectedNote(updated);
-                refreshNotes();
+                setNotes((prev) =>
+                  prev.map((item) =>
+                    item.id === updated.id ? { ...item, ...updated } : item,
+                  ),
+                );
+                void refreshNotes();
               }}
               onOpenTeleprompter={(target) => {
                 setTeleprompterTarget(target);

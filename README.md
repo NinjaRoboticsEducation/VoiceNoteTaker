@@ -43,7 +43,7 @@
 - [8. 4-Language UI & Speaking Language Guide](#8-4-language-ui--speaking-language-guide)
 - [9. Personal Notes Wiki: Save, Summary, Manual Ingest, Delete & Maintenance](#9-personal-notes-wiki-save-summary-manual-ingest-delete--maintenance)
 - [10. Connecting Obsidian & AI Coding Tools (MCP Bridge)](#10-connecting-obsidian--ai-coding-tools-mcp-bridge)
-  - [Available Read-Only MCP Tools & Resources](#available-read-only-mcp-tools--resources)
+  - [Available MCP Tools & Resources](#available-mcp-tools--resources)
   - [Step-by-Step Setup: Antigravity, Codex & Claude Code](#step-by-step-setup-antigravity-codex--claude-code)
   - [Security & Offline Guarantees](#security--offline-guarantees)
 - [11. Optional LAN Remote Access, API Quick Reference & Troubleshooting](#11-optional-lan-remote-access-api-quick-reference--troubleshooting)
@@ -70,9 +70,9 @@ flowchart LR
 2. **Silence-Aware Chunking & Caching** — Long takes are automatically split at natural pauses (`<= 180s` per chunk) and each transcript is saved immediately so interrupted jobs pick up right where they left off.
 3. **Stage 1: Refine** — AI transcribes your clips and removes stutters, filler words, and false starts in streaming segments while keeping your exact voice and meaning. You can edit the draft freely — even if you jump to Settings and back.
 4. **Stage 2: Structure** — Choose from 6 built-in templates (**Default Hook → Middle → Ending**, **YouTube Tutorial**, **Reporting / Asset Overview**, **Short-Form 60s**, **Storytelling**, or **Custom Outline**) or click **Manage Templates** to edit, add, and reset reusable templates stored locally in `data/templates.json`. When choosing **Custom Outline**, use the built-in format guide and **Insert Example** button to get started quickly.
-5. **Teleprompter** — Launch the distraction-free **Ocean Depths** teleprompter with **Presentation-Safe Voice Tracking** (shared across both Local `SenseVoice-Small INT8` / `whisper-tiny` and Cloud `gemini-transcribe-live-1`). It holds steady during filler words or ad-libs, confirms large forward jumps or backward rewinds in two steps, includes a one-click **Undo Jump** pill (`Z` / `Backspace`), and offers a live **Strict Lock** toggle when you want forward-only line-by-line control. In **Local Mode**, it defaults to offline **`SenseVoice-Small (INT8)`** (`:18082`, with automatic fallback to `ggml-tiny.bin` if needed) for strict privacy and crisp Japanese/English/Chinese tracking (with browser **`Web Speech API`** available only as an explicit opt-in toggle). In **Cloud / Hybrid Mode**, it streams non-overlapping 16 kHz audio over the **Gemini Live API WebSocket** (`gemini-transcribe-live-1`), and automatically latches to local tracking if Cloud disconnects mid-session.
-6. **Finalize & Save** — Saves your final note as a locked, read-only Markdown file in `data/notes_wiki/raw/notes/` and automatically deletes temporary audio recordings to save disk space. Saved notes open in a built-in, XSS-safe **Markdown Reader** with a **Formatted / Raw** toggle while **Copy Script** keeps raw Markdown intact.
-7. **Manual Ingest, Delete & Ask Wiki** — Click **Ingest into Wiki** on any saved note to watch a **live streaming progress bar** as it indexes into your Personal Notes Wiki. Use **Ask Wiki** to search, remix, and click `[Title, YYYY-MM-DD]` citation pills with live retrieval/thinking progress updates, or click the trash-can icon in the left **Archive Sidebar** to delete a saved note and clean up its synced wiki files.
+5. **Teleprompter** — Launch the distraction-free **Ocean Depths** teleprompter with **Bidirectional Presentation-Safe Voice Tracking** (shared across both Local `SenseVoice-Small INT8` / `whisper-tiny` and Cloud `gemini-transcribe-live-1`). The local SenseVoice worker uses a zero-bloat Python stdlib server for a **~2.8s cold start** even on external USB drives, paired with low-latency overlapping sliding-window audio capture (`650 ms` hop / `1,400 ms` window). It smoothly tracks forward **and** backward (`-1/-2` rewinds and `+2/+3` catch-up), handles both punchy short sentences and long passages, flashes brief direction pills (`Caught up +2` / `Stepped back -1`), holds steady during filler words or ad-libs, confirms far jumps (`4+` lines) in two steps, includes a one-click **Undo Jump** pill (`Z` / `Backspace`), protects manual clicks with a `500 ms` tracking cooldown, and offers a live **Strict Lock** toggle when you want forward-only line-by-line control. In **Local Mode**, it defaults to offline **`SenseVoice-Small (INT8)`** (`:18082`, with automatic fallback to `ggml-tiny.bin` if needed and a visible UI notice if a fallback occurs) for strict privacy and crisp Japanese/English/Chinese tracking (with browser **`Web Speech API`** available only as an explicit opt-in toggle). In **Cloud / Hybrid Mode**, it streams non-overlapping 16 kHz audio over the **Gemini Live API WebSocket** (`gemini-transcribe-live-1`), and automatically latches to local tracking if Cloud disconnects mid-session.
+6. **Finalize & Save** — Saves your final note as an **Editable (Not Yet Ingested)** Markdown file (`0644`) in `data/notes_wiki/raw/notes/` and automatically deletes temporary audio recordings to save disk space. You can polish the title, tags, and Markdown body inline (or via MCP) before ingestion; once ingested into your Personal Notes Wiki, the note locks to **Read-Only (Ingested)** (`0444`) to protect wiki citations. Saved notes open in a built-in, XSS-safe **Markdown Reader** with a **Formatted / Raw** toggle while **Copy Script** keeps raw Markdown intact.
+7. **Manual Ingest, Delete & Ask Wiki** — Click **Ingest into Wiki** on any saved note to watch a **live streaming progress bar** as it indexes into your Personal Notes Wiki. Use **Ask Wiki** to search compact passages across both compiled wiki references and raw transcripts (supporting EN/JA/ZH), remix ideas, and click `[Title, YYYY-MM-DD]` citation pills with live retrieval/thinking progress updates and automatic context budgeting so local AI never hits `HTTP 500` overflows. Click the trash-can icon in the left **Archive Sidebar** to delete a saved note and clean up its synced wiki files.
 
 ### Two-Pass Studio Recording (Live Preview vs. High Accuracy)
 
@@ -106,8 +106,8 @@ Both **Studio Live Preview** and the **Teleprompter** share the same **Adaptive-
 
 | Engine | When Used | How Audio Is Sent | Privacy |
 | :--- | :--- | :--- | :--- |
-| **`Local SenseVoice-Small INT8` (`:18082`)** *(Default in Local Mode)* | Offline local tracking (auto-falls back to `whisper-tiny` if missing) | Non-overlapping `0.8–1.8s` speech bursts (flushed on `350 ms` pause) via `sherpa-onnx` INT8 (*8-bit quantized* — smaller, faster neural weights) | 100% offline, air-gapped (`0 MB` RAM when idle) |
-| **`Local Whisper Tiny` (`:18082`)** *(Safety Fallback / Rollback)* | Automatic fallback or `VOICENOTE_LIVE_STT_ENGINE=whisper-tiny` | Non-overlapping `1.2–2.2s` speech bursts (flushed on pause) with fast non-looping CPU flags | 100% offline, air-gapped |
+| **`Local SenseVoice-Small INT8` (`:18082`)** *(Default in Local Mode)* | Offline local tracking (auto-falls back to `whisper-tiny` if missing) | Low-latency overlapping sliding window in Teleprompter (**`1,400 ms` window / `650 ms` hop**, flushed on `250 ms` pause) via a fast-boot stdlib worker (`~2.8s` cold start) and `sherpa-onnx` INT8 | 100% offline, air-gapped (`0 MB` RAM when idle) |
+| **`Local Whisper Tiny` (`:18082`)** *(Safety Fallback / Rollback)* | Automatic fallback or `VOICENOTE_LIVE_STT_ENGINE=whisper-tiny` | Overlapping sliding window in Teleprompter (`1,800 ms` window / `650 ms` hop) with fast non-looping CPU flags | 100% offline, air-gapped |
 | **`Gemini Live` (`gemini-transcribe-live-1`)** | Cloud / Hybrid Mode | Continuous **non-overlapping 350 ms PCM** (*Pulse-Code Modulation* — raw uncompressed 16 kHz audio) frames + pause flush signal | Streams to Google Gemini (falls back one-way to Local on error) |
 | **`Browser Web Speech API`** *(Optional Opt-In)* | Manual toggle only | Handled by your browser when you explicitly switch it on | Depends on your browser vendor |
 
@@ -125,12 +125,14 @@ flowchart LR
 
 | Safety Feature | What You See on Screen | Why It Helps Presenters |
 | :--- | :--- | :--- |
-| **Calm 3-State Status Pill** | `Tracking` · `Off-Script — Holding` · `Re-locking...` | Lets you tell at a glance whether the teleprompter is locked on, calmly waiting through an ad-lib, or confirming a jump. |
+| **Calm 3-State Status Pill & Direction Pills** | `Tracking` · `Off-Script — Holding` · `Re-locking...` plus auto-fading `Caught up +2` / `Stepped back -1` pills | Lets you tell at a glance whether the teleprompter is locked on, calmly waiting through an ad-lib, catching up, or stepping back when you repeat a sentence. |
+| **Bidirectional Nearby Tracking (`-2` to `+3`)** | Smoothly steps back (`-1`/`-2`) or catches up (`+2`/`+3`) | Overlapping `650 ms` frames let you repeat a previous line or skip ahead briefly and re-lock in ~1.0–1.3s — without waiting for a global resync. |
+| **Short-Sentence & Long-Passage Tuning** | Punchy transitions advance on 1 distinctive word; long paragraphs track progress continuously | Short lines (`"Let's begin."` / `"次に進みます。"`) never stall, and long passages keep the currently spoken portion centered. |
 | **Ad-Lib Holding** | Stays gently on your current line | Coughs, filler words, jokes, or audience tangents won't yank the script away. After two off-script phrases, old tangent words are cleared so returning to the script snaps back cleanly. |
-| **2-Step Propose → Confirm Jump** | `Re-locking...` on first match, jumps on second | Protects against accidental jumps from a single random word match — **and** lets you self-recover **backward** if you repeat an earlier section of your talk. |
+| **2-Step Propose → Confirm Far Jump** | `Re-locking...` on first match, jumps on second (`4+` lines away) | Protects against accidental jumps from a single random word match — **and** lets you self-recover anywhere across the whole script. |
 | **One-Click Undo Jump** | Floating **Undo Jump** pill (auto-hides after 6s) | Made a jump you didn't want? Click **Undo Jump** (or press `Z` / `Backspace` while the pill is visible) to return to where you were. |
-| **Presentation Safe vs. Strict Lock** | Live mode toggle inside Teleprompter controls | **Presentation Safe** (default) allows confident `+2` skips and confirmed jumps/rewinds. **Strict Lock** allows only line-by-line `+0`/`+1` progress — ideal for formal speeches where auto-jumping is never desired. |
-| **Manual Jump Protection** | Instant jump via click or Up/Down arrows | Clicking a line clears stale audio still waiting in the queue and briefly ignores trailing old words (`0.9s` in Cloud Mode) so the cursor never snaps back. |
+| **Presentation Safe vs. Strict Lock** | Live mode toggle inside Teleprompter controls | **Presentation Safe** (default) allows confident `+2/+3` catch-ups, `-1/-2` rewinds, and confirmed far jumps. **Strict Lock** allows only line-by-line `+0`/`+1` progress — ideal for formal speeches where auto-jumping is never desired. |
+| **Manual Jump Protection** | Instant jump via click or Up/Down arrows (`500 ms` tracking cooldown) | Clicking a line clears stale audio still waiting in the queue and briefly ignores trailing old words (`500 ms` tracking cooldown; `0.9s` suppression in Cloud Mode) so the cursor never snaps back. |
 
 ### Why VoiceNoteTaker is Different
 
@@ -173,8 +175,8 @@ To keep memory usage and cold-start times reasonable on CPU-only machines (such 
 
 | Machine Profile | Default `--ctx-size` | Default `--parallel` | Why |
 | :--- | :---: | :---: | :--- |
-| **<= 20 GB RAM** | `8192` | `2` (override via `LLAMA_PARALLEL`) | Prevents memory pressure and keeps single-user notes responsive. |
-| **x86_64 CPU (> 20 GB RAM)** | `16384` (override via `LLAMA_CTX_SIZE`) | `2` (override via `LLAMA_PARALLEL`) | Slashes KV-cache RAM and cold-start time compared to `65536`. |
+| **<= 20 GB RAM** | `8192` | `1` (override via `LLAMA_PARALLEL`) | Single-slot mode gives you the full `8,192`-token context window instead of halving it to `4,096`. |
+| **x86_64 CPU (> 20 GB RAM)** | `16384` (override via `LLAMA_CTX_SIZE`) | `1` (override via `LLAMA_PARALLEL`) | Single-slot mode doubles usable context (`8,192 -> 16,384`) and cuts KV-cache RAM in half. |
 | **Apple Silicon (`arm64`, >= 32 GB)** | `65536` | `2` (override via `LLAMA_PARALLEL`) | Takes advantage of unified memory for very long contexts. |
 
 > [!TIP]
@@ -407,7 +409,7 @@ Long multi-clip recordings used to ask the local LLM to structure the entire scr
 
 ### Resilient Recent Saved Notes Sync
 
-Your saved notes in `data/notes_wiki/raw/notes/` are locked (`0444`) on disk and protected against transient UI sync races:
+Your saved notes in `data/notes_wiki/raw/notes/` stay **editable while un-ingested** (`0644`), lock to **read-only (`0444`) upon ingestion**, and are protected against transient UI sync races:
 - **Automatic startup retry:** On initial load, VoiceNoteTaker retries failed API calls up to 3 times (`1s / 2s / 3s` backoff) and shows a dismissible offline/retry banner instead of silently rendering an empty list.
 - **Auto-refresh on navigation & focus:** Returning to **Home**, closing a note detail view, or refocusing the browser tab automatically refreshes your saved notes and health status.
 - **Manual Refresh button:** Both **Home → Recent Saved Notes** and the left **Archive Sidebar** include a lightweight Refresh icon button.
@@ -429,13 +431,14 @@ VoiceNoteTaker keeps your **interface language** and **speaking language** compl
 Your finished scripts live inside `VoiceNoteTaker/data/notes_wiki/`, structured cleanly with `WikiTemplate`:
 
 - **Reusable Script Templates (`Manage Templates`):** In **Studio → Stage 2**, click **Manage Templates** to open the built-in template manager. You can create new reusable templates, customize built-in templates, delete custom entries, or reset built-in templates back to their defaults — all persisted safely in `data/templates.json`. When using **Custom Outline**, follow the inline format guide (`One section per line: - Section Name: optional guidance`) or click **Insert Example** to populate a ready-to-edit outline.
-- **Finalize & Save (Raw Only):** Clicking **Finalize & Save Note** writes a locked (`0444` read-only) Markdown file to `data/notes_wiki/raw/notes/<id>.md` with YAML metadata (`title`, `date`, `language`, `template_used`, `tags`, `summary`, `ingestion_status: not_ingested`) and deletes temporary audio clips.
-- **Quick-Recall Content Summary:** Open any saved note and click **Generate Summary** (or **Regenerate Summary**) to get a concise **TL;DR**, **Key Topics** pill chips, and **Key Takeaways** rendered with the XSS-safe Markdown Reader — complete with a live progress bar, elapsed seconds, and automatic **Cloud → Local fallback** if Gemini hits a quota limit (`429`) or temporary outage (`503`). Summaries are saved in a separate sidecar cache (`data/note_summaries/<note_id>.json`) so your original `0444` read-only note file stays 100% untouched. Deleting a note automatically removes its cached summary too.
+- **Finalize & Save (Editable Draft First):** Clicking **Finalize & Save Note** writes an **Editable (Not Yet Ingested)** Markdown file (`0644`) to `data/notes_wiki/raw/notes/<id>.md` with YAML metadata (`title`, `date`, `language`, `template_used`, `tags`, `summary`, `ingestion_status: not_ingested`) and deletes temporary audio clips.
+- **Edit Un-Ingested Saved Notes:** While a note shows **Editable (Not Yet Ingested)**, click **Edit Note** to open an inline editor for **Title**, interactive **Tag chips** (press Enter or comma to add), and **Markdown Content** with **Write / Preview** tabs. Closing or switching notes with unsaved edits opens an in-app confirmation modal. Saving updates the note cleanly via `PATCH /api/notes/{id}`, refreshes the sidebar immediately, and automatically clears any outdated quick-recall summary cache. Once you ingest the note, it becomes **Read-Only (Ingested)** (`0444`) so wiki citations stay intact.
+- **Quick-Recall Content Summary:** Open any saved note and click **Generate Summary** (or **Regenerate Summary**) to get a concise **TL;DR**, **Key Topics** pill chips, and **Key Takeaways** rendered with the XSS-safe Markdown Reader — complete with a live progress bar, elapsed seconds, and automatic **Cloud → Local fallback** if Gemini hits a quota limit (`429`) or temporary outage (`503`). Summaries are saved in a separate sidecar cache (`data/note_summaries/<note_id>.json`) with a SHA-256 fingerprint so your original note file stays untouched (and editing an un-ingested note automatically clears the stale summary). Deleting a note automatically removes its cached summary too.
 - **XSS-Safe Markdown Reader (`Formatted / Raw`):** Both **Note Detail** and **Ask Wiki** (including the Source Preview drawer) render notes through a zero-dependency, XSS-safe React Markdown reader supporting headings, fenced code blocks, blockquotes, lists, bold/italic/inline code, and clickable `[Title, YYYY-MM-DD]` citation pills. Toggle freely between **Formatted** and **Raw** views — **Copy Script**, **Copy Summary**, and **Copy Output** always copy the untouched raw Markdown.
-- **Live Streaming Wiki Ingestion:** Open any saved note and click **Ingest into Wiki**. A live progress bar powered by Server-Sent Events (*SSE* — a lightweight one-way live update stream from the backend to your browser) via `POST /api/notes/{id}/ingest/stream` tracks each step (**Registering → Normalizing → Synthesizing → Applying → Complete**) with elapsed seconds and automatic fallback notices. Its badge updates from **Not Yet Ingested** to **Ingested**.
-- **Delete Saved Note (Synced Cleanup):** Hover any note in the left **Archive Sidebar** and click the trash-can button. An inline two-step **Confirm / Cancel** prompt (no browser popup) calls `DELETE /api/notes/{id}`, removes the locked raw note, deletes its synced `wiki/references/`, derived, catalog, and `data/note_summaries/` files, and rebuilds the wiki indexes cleanly.
+- **Live Streaming Wiki Ingestion:** Open any saved note and click **Ingest into Wiki**. A live progress bar powered by Server-Sent Events (*SSE* — a lightweight one-way live update stream from the backend to your browser) via `POST /api/notes/{id}/ingest/stream` tracks each step (**Registering → Normalizing → Synthesizing → Applying → Complete**) with elapsed seconds and automatic fallback notices. Its badge updates from **Editable (Not Yet Ingested)** to **Read-Only (Ingested)** (`0444`).
+- **Delete Saved Note (Synced Cleanup):** Hover any note in the left **Archive Sidebar** and click the trash-can button. An inline two-step **Confirm / Cancel** prompt (no browser popup) calls `DELETE /api/notes/{id}`, removes the raw note (whether editable or locked), deletes its synced `wiki/references/`, derived, catalog, and `data/note_summaries/` files, and rebuilds the wiki indexes cleanly.
 - **Manual "Run Wiki Maintenance":** In **Settings**, click **Run Wiki Maintenance** to run health, index, and link checks across your personal wiki and view a plain-English report.
-- **Ask Wiki & Remix (Live Progress):** Search across your notes and generate new scripts while watching a live streaming progress bar (`POST /api/wiki/ask/stream`) through **Searching → Context → Thinking → Verifying → Complete**, complete with heartbeat elapsed updates while the AI thinks. Click any inline `[Title, YYYY-MM-DD]` citation pill to preview the original source note.
+- **Ask Wiki Passage RAG & Context Reliability:** Instead of stuffing entire raw transcripts into one prompt, Ask Wiki searches **compact passages** across both compiled `wiki/references/` pages and `raw/notes/` transcripts using lightweight multilingual retrieval (supporting **English, Japanese, and Chinese** bigrams/phrases with per-note diversity). It automatically sizes context to fit your active AI's context window — using single-slot `llama-server --parallel 1` and a CPU-friendly default budget (**`1,800` tokens** on CPU-only machines, customizable via `VOICENOTE_LOCAL_ASK_BUDGET_TOKENS`). If a prompt ever approaches a limit, Ask Wiki trims lower-ranked passages and retries once cleanly. Any persistent error returns a clear, human-readable message immediately instead of an opaque `HTTP 500` or duplicate retry. Watch the live progress bar (`POST /api/wiki/ask/stream`) through **Searching → Context → Thinking → Verifying → Complete**, and click any inline `[Title, YYYY-MM-DD]` citation pill to preview the original source note.
 
 ---
 
@@ -450,27 +453,28 @@ Because `data/notes_wiki/` is plain Markdown, you can open it directly in **Obsi
 
 ```mermaid
 flowchart LR
-    AI["AI Coding Tools\n(Antigravity / Codex / Claude Code)"] -->|"Stdio JSON-RPC 2.0\n(Zero open ports)"| MCP["voicenotetaker MCP Server\n(Read-Only, Works Powered Off)"]
-    MCP --> Notes["data/notes_wiki/raw/notes/*.md\n(Locked 0444 notes)"]
+    AI["AI Coding Tools\n(Antigravity / Codex / Claude Code)"] -->|"Stdio JSON-RPC 2.0\n(Zero open ports)"| MCP["voicenotetaker MCP Server\n(6 Read-Only + 1 Un-Ingested Edit Tool)"]
+    MCP --> Notes["data/notes_wiki/raw/notes/*.md\n(0644 un-ingested / 0444 ingested)"]
     MCP --> Summaries["data/note_summaries/*.json\n(Cached TL;DR & Topics)"]
-    MCP --> Wiki["data/notes_wiki/wiki/**/*.md\n(Ingested knowledge base)"]
+    MCP --> Wiki["data/notes_wiki/wiki/**/*.md\n(Read-only ingested wiki)"]
 ```
 
-### Available Read-Only MCP Tools & Resources
+### Available MCP Tools & Resources
 
-The `voicenotetaker` MCP server exposes **6 read-only tools** and **3 read-only resources**:
+The `voicenotetaker` MCP server exposes **7 tools** (6 read-only + 1 controlled edit tool for un-ingested raw notes) and **3 read-only resources**:
 
-| Tool / Resource | What It Does |
-| :--- | :--- |
-| `voicenotetaker_list_notes` | Browse or filter saved voice notes by keyword, language, tag, or ingestion status (includes cached `tldr` & `key_topics`). |
-| `voicenotetaker_get_note` | Read the full structured script, metadata, and cached Quick-Recall Summary for one saved note. |
-| `voicenotetaker_search_wiki` | Search across your ingested `notes_wiki` and saved notes with citations and an `un_ingested_count` hint. |
-| `voicenotetaker_list_wiki_pages` | List ingested Markdown pages inside `data/notes_wiki/wiki/` by category. |
-| `voicenotetaker_read_wiki_page` | Read one synthesized wiki page with frontmatter and cited source note IDs. |
-| `voicenotetaker_wiki_status` | Check vault health, note counts, ingested vs. un-ingested totals, and top tags. |
-| `voicenotetaker://wiki/status` | Resource URI returning vault overview and health JSON. |
-| `voicenotetaker://notes/{note_id}` | Resource URI returning the Markdown content of a saved note. |
-| `voicenotetaker://wiki/pages/{relative_path}` | Resource URI returning the Markdown content of an ingested wiki page. |
+| Tool / Resource | Mode | What It Does |
+| :--- | :---: | :--- |
+| `voicenotetaker_list_notes` | Read-Only | Browse or filter saved voice notes by keyword, language, tag, or ingestion status (includes cached `tldr` & `key_topics`). |
+| `voicenotetaker_get_note` | Read-Only | Read the full structured script, metadata, `editable` flag, `content_sha256`, and cached Quick-Recall Summary for one saved note. |
+| `voicenotetaker_search_wiki` | Read-Only | Search across your ingested `notes_wiki` and saved notes with citations and an `un_ingested_count` hint. |
+| `voicenotetaker_list_wiki_pages` | Read-Only | List ingested Markdown pages inside `data/notes_wiki/wiki/` by category. |
+| `voicenotetaker_read_wiki_page` | Read-Only | Read one synthesized wiki page with frontmatter and cited source note IDs. |
+| `voicenotetaker_wiki_status` | Read-Only | Check vault health, note counts, ingested vs. un-ingested totals, and top tags. |
+| `voicenotetaker_edit_raw_note` | Un-Ingested Only | Safely edit the `title`, `tags`, or `content` of an **un-ingested** raw note only. Supports `dry_run` unified-diff preview, `expected_sha256` optimistic concurrency, safe YAML serialization, stale summary cleanup, and logs metadata-only audit entries to `data/mcp_edit_audit.jsonl`. Set `VOICENOTE_MCP_ALLOW_EDIT=0` to disable it completely. |
+| `voicenotetaker://wiki/status` | Resource | Resource URI returning vault overview and health JSON. |
+| `voicenotetaker://notes/{note_id}` | Resource | Resource URI returning the Markdown content of a saved note. |
+| `voicenotetaker://wiki/pages/{relative_path}` | Resource | Resource URI returning the Markdown content of an ingested wiki page. |
 
 ### Step-by-Step Setup: Antigravity, Codex & Claude Code
 
@@ -516,7 +520,7 @@ VoiceNoteTaker/.venv/bin/python -B -m voicenotetaker.mcp_server --print-config
 ### Security & Offline Guarantees
 
 - **Works while powered off:** Reads your Markdown vault and summary cache directly from disk — no web server (`:8810`) or `llama-server` needed.
-- **Strictly read-only:** Cannot create, edit, ingest, or delete notes, modify wiki pages, or start/stop servers.
+- **Strict edit boundaries & kill switch:** Ingested notes, compiled wiki pages, and deletion/ingestion actions remain strictly protected. `voicenotetaker_edit_raw_note` can only modify **un-ingested** raw notes, writes redacted metadata-only audit records (never note text or secrets) to `data/mcp_edit_audit.jsonl`, and supports `VOICENOTE_MCP_ALLOW_EDIT=0` to make any MCP client strictly read-only.
 - **Zero secret exposure & path jail:** Never reads `data/.secrets/.gemini_api_key`, `.env` API keys, or audio files, and blocks any `..` path traversal or escaping symlinks.
 - **Zero cloud cost or extra dependencies:** Pure Python standard-library stdio JSON-RPC 2.0; never calls Gemini APIs or opens a network port.
 
@@ -538,6 +542,7 @@ Key endpoints used by the Studio Live Preview, Teleprompter, and Two-Pass Polish
 | `WS` | `/ws/teleprompter` | Persistent two-way WebSocket for **Teleprompter Voice Tracking** (supports `tracking_mode` on `init`, live `set_tracking_mode`, manual `jump` with `epoch`, in-flight stale decode/cue protection, and `"cue"` payloads carrying `tracking_state`, `jumped_from`, `jump_epoch`, and `tracking_mode`). |
 | `POST` | `/api/drafts/{draft_id}/clips` | Uploads a recorded audio clip; accepts optional `live_transcript` form field from Pass 1. |
 | `PATCH` | `/api/drafts/{draft_id}/clips/{clip_id}` | Updates a clip's saved `live_transcript` inline before running Stage 1 polish. |
+| `PATCH` | `/api/notes/{note_id}` | Updates `title`, `tags`, or `final_transcript` of an **un-ingested** saved note (supports `expected_sha256`; returns `409 Conflict` if already ingested, `412` on hash mismatch). |
 | `POST` | `/api/drafts/{draft_id}/refine` | Runs Stage 1 **Refine**; accepts `transcription_source: "high_accuracy" \| "live_preview"` (default `"high_accuracy"`). |
 | `POST` | `/api/drafts/{draft_id}/refine/stream` | Same Stage 1 **Refine** as Server-Sent Events (*SSE*) with live progress/token streaming and `transcription_source`. |
 
@@ -547,7 +552,8 @@ Key endpoints used by the Studio Live Preview, Teleprompter, and Two-Pass Polish
 | :--- | :--- |
 | **"Preview unavailable" / WebSocket `403` after git rollback or update** | Your browser may be loading an outdated `frontend/dist/` bundle that doesn't match the running backend. Rebuild and restart: `cd frontend && npm run build && cd .. && ./stop.sh && ./start.sh`. |
 | **Top bar says "Local AI Loading..."** | Normal on cold start — a 7 GB GGUF model can take 1–5 minutes to load on CPU. Wait for the pill to turn green before clicking Refine. |
-| **Live Preview or Teleprompter feels slow during Local AI loading** | The on-demand live STT worker on `:18082` (`SenseVoice-Small INT8` by default, or `whisper-tiny` fallback) caps CPU usage to 4 threads on a 6-core CPU so it doesn't starve `llama-server`. Expect a one-time `~3.1–3.5s` cold start per session; each utterance then finishes in `~0.17–0.22s`. |
+| **Live Preview or Teleprompter feels slow during Local AI loading** | The on-demand live STT worker on `:18082` (`SenseVoice-Small INT8` via a fast-boot stdlib server) starts in **`~2.8s` cold** even on external USB drives and caps CPU usage to 4 threads on a 6-core CPU so it doesn't starve `llama-server`. Each overlapping sliding-window frame finishes quickly and falls back to `whisper-tiny` only if SenseVoice fails to load (with a visible UI notice). |
+| **Ask Wiki returns a context-size error or feels slow on CPU** | Ask Wiki automatically budgets passages to **`1,800` tokens** on CPU-only machines (with single-slot `llama-server --parallel 1`). You can adjust this with `VOICENOTE_LOCAL_ASK_BUDGET_TOKENS` before running `./start.sh`, or switch Ask Wiki to **Cloud Gemini** in Settings. |
 | **Want to switch back to `whisper-tiny` for live tracking** | Set `VOICENOTE_LIVE_STT_ENGINE=whisper-tiny` before running `./start.sh`. Your `ggml-tiny.bin` fallback stays intact so rollback is instant and requires no re-download. |
 | **Hot or sensitive microphone never seems to pause** | VoiceNoteTaker uses **Adaptive-VAD** to auto-calibrate your room noise floor. Speak normally for a moment after hitting Record and leave a brief pause (`~0.5–0.9s`) between phrases; lowering OS input gain slightly also helps prevent clipping. |
 | **Gemini hit quota (`429`) or fell back to Local** | You'll see an amber notice banner while Local AI finishes the step. Switch to **Smart Hybrid** (Local Whisper STT + Cloud LLM) to cut Gemini token usage by ~98%. |

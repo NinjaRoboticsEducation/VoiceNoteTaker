@@ -1,9 +1,10 @@
-"""Presentation-safe multilingual teleprompter matcher for EN, JA, zh-Hant, and zh-Hans."""
+"""Bidirectional sliding-window multilingual teleprompter matcher (EN, JA, zh-Hant, zh-Hans)."""
 
 from __future__ import annotations
 
 import math
 import re
+import time
 import unicodedata
 from collections import deque
 from dataclasses import asdict, dataclass
@@ -22,7 +23,6 @@ LATIN_WORD_RE = re.compile(r"[a-z0-9]+(?:'[a-z0-9]+)?")
 STREAM_TOKEN_RE = re.compile(
     r"[a-z0-9]+(?:'[a-z0-9]+)?|[\u4e00-\u9fff\u3040-\u30ff\u31f0-\u31ff]"
 )
-_ALNUM_CJK_RE = re.compile(r"[^\w\u4e00-\u9fff\u3040-\u30ff]+")
 
 _EN_STOPWORDS: frozenset[str] = frozenset(
     {
@@ -191,7 +191,6 @@ def split_script_sentences(text: str, language: str = "en") -> list[str]:
         line = raw_line.strip()
         if not line:
             continue
-        # Strip Markdown heading / bullet decorations for natural speech cues
         line = re.sub(r"^#{1,6}\s+", "", line)
         line = re.sub(r"^[-*+]\s+", "", line)
         line = re.sub(r"^\d+\.\s+", "", line)
@@ -200,7 +199,6 @@ def split_script_sentences(text: str, language: str = "en") -> list[str]:
 
     sentences: list[str] = []
     for line in cleaned_lines:
-        # Split on English or CJK sentence terminators while keeping punctuation
         parts = re.split(r"(?<=[.!?。！？])\s*", line)
         for part in parts:
             s = part.strip()
@@ -224,20 +222,6 @@ def _extract_stream_tokens(text: str, language: str) -> list[str]:
     return STREAM_TOKEN_RE.findall(norm)
 
 
-def _extract_tokens(text: str, language: str) -> list[str]:
-    """Extracts Latin words plus CJK unigrams and bigrams for resilient fuzzy scoring."""
-    norm = _normalize_for_match(text, language)
-    if not norm:
-        return []
-    tokens: list[str] = []
-    tokens.extend(LATIN_WORD_RE.findall(norm))
-    cjk_chars = CJK_CHAR_RE.findall(norm)
-    tokens.extend(cjk_chars)
-    for i in range(len(cjk_chars) - 1):
-        tokens.append(cjk_chars[i] + cjk_chars[i + 1])
-    return tokens
-
-
 def _is_cjk_char(tok: str) -> bool:
     return len(tok) == 1 and CJK_CHAR_RE.match(tok) is not None
 
@@ -256,7 +240,6 @@ def _strip_ja_fillers(text: str) -> str:
 
 
 def _extract_cjk_bigrams(tokens: list[str]) -> set[str]:
-    """Returns contiguous CJK character bigrams from a token list."""
     bigrams: set[str] = set()
     for i in range(len(tokens) - 1):
         a, b = tokens[i], tokens[i + 1]
@@ -266,7 +249,6 @@ def _extract_cjk_bigrams(tokens: list[str]) -> set[str]:
 
 
 def _extract_distinctive_cjk_bigrams(tokens: list[str], *, strip_ja: bool = True) -> set[str]:
-    """Returns contiguous CJK bigrams after stripping JA fillers and pure-particle pairs."""
     cjk_seq = "".join(t for t in tokens if _is_cjk_char(t))
     if not cjk_seq:
         return set()
@@ -276,7 +258,6 @@ def _extract_distinctive_cjk_bigrams(tokens: list[str], *, strip_ja: bool = True
     for seg in cjk_seq.split():
         for i in range(len(seg) - 1):
             a, b = seg[i], seg[i + 1]
-            # Exclude pairs consisting solely of particles/fillers
             if a in _ALL_PARTICLE_CHARS and b in _ALL_PARTICLE_CHARS:
                 continue
             bigrams.add(a + b)
@@ -284,13 +265,25 @@ def _extract_distinctive_cjk_bigrams(tokens: list[str], *, strip_ja: bool = True
 
 
 def _distinctive_cjk_chars(tokens: list[str], *, strip_ja: bool = True) -> list[str]:
-    """Returns CJK characters excluding JA filler substrings and common particles."""
     cjk_seq = "".join(t for t in tokens if _is_cjk_char(t))
     if not cjk_seq:
         return []
     if strip_ja:
         cjk_seq = _strip_ja_fillers(cjk_seq)
     return [ch for ch in cjk_seq if ch != " " and ch not in _ALL_PARTICLE_CHARS]
+
+
+def _merge_overlapping_tokens(prev_tokens: list[str], new_tokens: list[str]) -> list[str]:
+    """Appends ``new_tokens`` to ``prev_tokens`` deduplicating suffix/prefix overlap."""
+    if not prev_tokens:
+        return list(new_tokens)
+    if not new_tokens:
+        return list(prev_tokens)
+    max_ov = min(len(prev_tokens), len(new_tokens))
+    for k in range(max_ov, 0, -1):
+        if prev_tokens[-k:] == new_tokens[:k]:
+            return prev_tokens + new_tokens[k:]
+    return prev_tokens + new_tokens
 
 
 @dataclass
@@ -303,6 +296,8 @@ class TeleprompterCue:
     tracking_state: str = "tracking"
     jumped_from: int | None = None
     jump_epoch: int = 0
+    intra_sentence_progress: float = 0.0
+    matched_token_index: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -321,7 +316,7 @@ class _SpanEval:
 
 
 class ForgivingTeleprompterMatcher:
-    """Presentation-safe multilingual teleprompter matcher with IDF weighting & 2-chunk re-lock."""
+    """Bidirectional sliding-window teleprompter matcher with hysteresis & 2-chunk re-lock."""
 
     def __init__(
         self,
@@ -329,14 +324,17 @@ class ForgivingTeleprompterMatcher:
         *,
         language: str = "en",
         current_index: int = 0,
-        lookahead_window: int = 5,
-        advance_tail_ratio: float = 0.92,
-        rolling_buffer_size: int = 20,
+        lookahead_window: int = 3,
+        lookbehind_window: int = 2,
+        advance_tail_ratio: float = 0.88,
+        rolling_buffer_size: int = 28,
+        rolling_window_seconds: float = 2.5,
         tracking_mode: TrackingMode = "presentation",
     ) -> None:
         self.sentences = list(sentences)
         self.language = language
         self.lookahead_window = max(1, lookahead_window)
+        self.lookbehind_window = max(0, lookbehind_window)
         self.advance_tail_ratio = max(0.5, min(1.0, advance_tail_ratio))
         self.current_index = max(0, min(current_index, max(0, len(self.sentences) - 1)))
         self.tracking_mode: TrackingMode = (
@@ -371,16 +369,17 @@ class ForgivingTeleprompterMatcher:
                 weight *= 0.2
             self._idf[tok] = max(0.15, weight)
 
-        # Precompute per-sentence distinctive content statistics
+        # Precompute per-sentence distinctive content statistics and final distinctive token
         self._sent_content_count: list[int] = []
         self._sent_cjk_len: list[int] = []
         self._sent_dist_cjk_len: list[int] = []
         self._sent_dist_bigrams_len: list[int] = []
+        self._sent_last_dist_pos: list[int | None] = []
         strip_ja = self.language == "ja" or any(
             "\u3040" <= t <= "\u30ff" for t in self._stream_tokens
         )
         self._strip_ja_fillers_enabled = strip_ja
-        for tokens in self._sent_tokens:
+        for idx, tokens in enumerate(self._sent_tokens):
             self._sent_content_count.append(
                 sum(1 for t in tokens if not _is_cjk_char(t) and not _is_stopword_or_particle(t))
             )
@@ -391,15 +390,26 @@ class ForgivingTeleprompterMatcher:
             self._sent_dist_bigrams_len.append(
                 len(_extract_distinctive_cjk_bigrams(tokens, strip_ja=strip_ja))
             )
+            s_start, _s_end = self._sent_ranges[idx]
+            last_dist: int | None = None
+            for offset, tok in enumerate(tokens):
+                if not _is_stopword_or_particle(tok):
+                    last_dist = s_start + offset
+            self._sent_last_dist_pos.append(last_dist)
 
         self._token_cursor: int = (
             self._sent_ranges[self.current_index][0] if self._sent_ranges else 0
         )
         self._rolling_buffer_size: int = max(4, rolling_buffer_size)
-        self._recent_tokens: deque[str] = deque(maxlen=self._rolling_buffer_size)
+        self._rolling_window_seconds: float = max(0.5, rolling_window_seconds)
+        self._recent_entries: deque[tuple[float, list[str]]] = deque()
+        self._recent_tokens: list[str] = []
         self._consecutive_misses: int = 0
         self._final_step: int = 0
+        # Pending far-jump candidate: (target_sent_idx, end_tok, step_num)
         self._pending_candidate: tuple[int, int, int] | None = None
+        # Pending nearby bidirectional confirmation: (target_sent_idx, end_tok, step_num)
+        self._pending_nearby: tuple[int, int, int] | None = None
         self.tracking_state: str = "tracking"
         self.jump_epoch: int = 0
 
@@ -413,8 +423,34 @@ class ForgivingTeleprompterMatcher:
     def token_cursor(self) -> int:
         return self._token_cursor
 
+    def _compute_sentence_progress(self, sent_idx: int, cursor_pos: int) -> tuple[float, int | None]:
+        if not self.sentences or sent_idx < 0 or sent_idx >= len(self._sent_ranges):
+            return 0.0, None
+        s_start, s_end = self._sent_ranges[sent_idx]
+        sent_len = s_end - s_start
+        if sent_len <= 0:
+            return 0.0, None
+        clamped = max(s_start, min(s_end, cursor_pos))
+        progress = round((clamped - s_start) / float(sent_len), 3)
+        rel_idx = max(0, min(sent_len - 1, clamped - s_start - 1)) if clamped > s_start else 0
+        return progress, rel_idx
+
+    def _append_recent_tokens(self, tokens: list[str], now_ts: float) -> None:
+        cutoff = now_ts - self._rolling_window_seconds
+        while self._recent_entries and self._recent_entries[0][0] < cutoff:
+            self._recent_entries.popleft()
+        self._recent_entries.append((now_ts, list(tokens)))
+        merged: list[str] = []
+        for _ts, toks in self._recent_entries:
+            merged = _merge_overlapping_tokens(merged, toks)
+        self._recent_tokens = merged[-self._rolling_buffer_size :]
+
+    def _clear_recent_tokens(self) -> None:
+        self._recent_entries.clear()
+        self._recent_tokens = []
+
     def set_tracking_mode(self, mode: str) -> TrackingMode:
-        """Validates and updates tracking mode live, clearing any pending jump candidate."""
+        """Validates and updates tracking mode live, clearing pending candidates."""
         norm = (mode or "").strip().lower()
         if norm not in VALID_TRACKING_MODES:
             raise ValueError(
@@ -422,12 +458,13 @@ class ForgivingTeleprompterMatcher:
             )
         self.tracking_mode = norm  # type: ignore[assignment]
         self._pending_candidate = None
+        self._pending_nearby = None
         if self.tracking_state == "relocking":
             self.tracking_state = "off_script"
         return self.tracking_mode
 
     def context_hint(self) -> str:
-        """Returns current + upcoming sentences for whisper-tiny --prompt hinting."""
+        """Returns current + upcoming sentences for STT prompt hinting."""
         if not self.sentences:
             return ""
         end = min(len(self.sentences), self.current_index + 3)
@@ -439,9 +476,10 @@ class ForgivingTeleprompterMatcher:
             self.jump_epoch = max(self.jump_epoch + 1, int(epoch))
         else:
             self.jump_epoch += 1
-        self._recent_tokens.clear()
+        self._clear_recent_tokens()
         self._consecutive_misses = 0
         self._pending_candidate = None
+        self._pending_nearby = None
         self.tracking_state = "tracking"
         if not self.sentences:
             self.current_index = 0
@@ -455,6 +493,8 @@ class ForgivingTeleprompterMatcher:
                 tracking_state="tracking",
                 jumped_from=None,
                 jump_epoch=self.jump_epoch,
+                intra_sentence_progress=0.0,
+                matched_token_index=None,
             )
         self.current_index = max(0, min(index, len(self.sentences) - 1))
         self._token_cursor = self._sent_ranges[self.current_index][0]
@@ -467,7 +507,16 @@ class ForgivingTeleprompterMatcher:
             tracking_state="tracking",
             jumped_from=None,
             jump_epoch=self.jump_epoch,
+            intra_sentence_progress=0.0,
+            matched_token_index=0,
         )
+
+    def _is_short_sentence(self, sent_idx: int) -> bool:
+        if sent_idx < 0 or sent_idx >= len(self.sentences):
+            return False
+        if self._sent_cjk_len[sent_idx] >= self._sent_content_count[sent_idx] * 2 and self._sent_cjk_len[sent_idx] > 0:
+            return self._sent_cjk_len[sent_idx] <= 8
+        return self._sent_content_count[sent_idx] <= 4
 
     def _token_weight(self, tok: str) -> float:
         if tok in self._idf:
@@ -498,7 +547,6 @@ class ForgivingTeleprompterMatcher:
             "\u3040" <= t <= "\u30ff" for t in query_tokens
         )
 
-        # Pure JA/ZH filler or particle utterance -> zero score immediately
         if is_cjk:
             q_dist_chars = _distinctive_cjk_chars(query_tokens, strip_ja=strip_ja)
             if not q_dist_chars:
@@ -577,10 +625,8 @@ class ForgivingTeleprompterMatcher:
             s_str = "".join(span_tokens)
             char_ratio = SequenceMatcher(None, q_str, s_str).ratio() if q_str and s_str else 0.0
             score = min(1.0, idf_recall * 0.45 + bigram_recall * 0.35 + char_ratio * 0.20)
-            # Scattered single characters/particles with zero contiguous bigrams never score high
             if matched_raw_bigrams == 0:
                 score = min(score, 0.25)
-            # Re-verify distinctive chars inside the matched span overlap (ignore filler matches)
             span_dist_set = set(_distinctive_cjk_chars(span_tokens, strip_ja=strip_ja))
             q_dist_list = _distinctive_cjk_chars(query_tokens, strip_ja=strip_ja)
             dist_overlap = sum(1 for ch in q_dist_list if ch in span_dist_set)
@@ -620,10 +666,21 @@ class ForgivingTeleprompterMatcher:
         sent_idx: int,
         *,
         for_jump: bool,
-        strict_skip_two: bool = False,
+        allow_short_adjacent: bool = False,
     ) -> bool:
         if sent_idx < 0 or sent_idx >= len(self.sentences):
             return False
+
+        is_short = self._is_short_sentence(sent_idx)
+        if allow_short_adjacent and is_short and abs(sent_idx - self.current_index) <= 1:
+            if ev.is_cjk:
+                return (
+                    ev.matched_cjk_chars >= 2
+                    and ev.matched_dist_cjk_chars >= 1
+                    and ev.score >= 0.65
+                )
+            return ev.matched_content_words >= 1 and ev.score >= 0.65
+
         if ev.is_cjk:
             sent_cjk = self._sent_cjk_len[sent_idx]
             sent_dist = self._sent_dist_cjk_len[sent_idx]
@@ -631,10 +688,10 @@ class ForgivingTeleprompterMatcher:
             if sent_dist == 0:
                 return False
             if for_jump:
-                req_chars = 6 if strict_skip_two else 5
+                req_chars = 5
                 req_bg = 2
                 char_ok = ev.matched_cjk_chars >= min(req_chars, sent_cjk) and (
-                    ev.matched_dist_cjk_chars >= min(4 if strict_skip_two else 3, sent_dist)
+                    ev.matched_dist_cjk_chars >= min(3, sent_dist)
                 )
                 bg_ok = ev.matched_dist_cjk_bigrams >= min(req_bg, max(1, sent_dist_bg)) and (
                     ev.matched_dist_cjk_chars >= min(3, sent_dist)
@@ -657,11 +714,8 @@ class ForgivingTeleprompterMatcher:
             return False
         if for_jump:
             if sent_content >= 3:
-                if ev.matched_content_words >= 3:
-                    return True
-                return (
-                    not strict_skip_two
-                    and ev.matched_content_words >= 2
+                return ev.matched_content_words >= 3 or (
+                    ev.matched_content_words >= 2
                     and ev.query_content_words == 2
                     and ev.score >= 0.78
                 )
@@ -676,7 +730,6 @@ class ForgivingTeleprompterMatcher:
         *,
         proximity_ref: int | None = None,
     ) -> tuple[_SpanEval, int, int]:
-        """Finds the best-matching contiguous span inside _stream_tokens[start_pos:end_pos]."""
         empty_eval = _SpanEval(0.0, 0, 0, 0, 0, 0, 0, self._is_cjk_dominant(query_tokens))
         if not query_tokens or start_pos >= end_pos:
             return empty_eval, start_pos, start_pos
@@ -737,7 +790,6 @@ class ForgivingTeleprompterMatcher:
         start_pos: int,
         end_pos: int,
     ) -> list[str] | None:
-        """Strips leading unmatched filler tokens when a cumulative chunk ends on target range."""
         if len(query_tokens) <= 6 or start_pos >= end_pos:
             return None
         range_content = {
@@ -767,7 +819,6 @@ class ForgivingTeleprompterMatcher:
         allow_leading_trim: bool = True,
         proximity_ref: int | None = None,
     ) -> tuple[_SpanEval, int, int, list[str]]:
-        """Scores chunk against a sentence/cross-sentence range with optional leading-filler trim."""
         best_eval, m_start, m_end = self._find_best_span(
             chunk_tokens,
             start_pos,
@@ -791,7 +842,6 @@ class ForgivingTeleprompterMatcher:
         return best_eval, m_start, m_end, match_tokens
 
     def _trim_span_end(self, query_tokens: list[str], start: int, end: int) -> int:
-        """Trims trailing unmatched tokens from the matched span so cursor stays accurate."""
         q_set = set(query_tokens)
         last_matched = end
         for pos in range(end - 1, start - 1, -1):
@@ -816,11 +866,67 @@ class ForgivingTeleprompterMatcher:
             return 0.62
         return 0.48
 
-    def process_transcript(self, spoken_text: str, *, is_final: bool = True) -> TeleprompterCue:
-        """Processes a spoken chunk safely using tiered presentation tracking rules.
+    def _make_cue(
+        self,
+        *,
+        matched_text: str,
+        confidence: float,
+        off_script: bool,
+        jumped_from: int | None = None,
+        cursor_pos: int | None = None,
+    ) -> TeleprompterCue:
+        pos = self._token_cursor if cursor_pos is None else cursor_pos
+        progress, rel_tok = self._compute_sentence_progress(self.current_index, pos)
+        return TeleprompterCue(
+            current_index=self.current_index,
+            next_index=self.next_index,
+            matched_text=matched_text,
+            confidence=confidence,
+            off_script=off_script,
+            tracking_state=self.tracking_state,
+            jumped_from=jumped_from,
+            jump_epoch=self.jump_epoch,
+            intra_sentence_progress=progress,
+            matched_token_index=rel_tok,
+        )
 
-        Interim hypotheses (``is_final=False``) are strictly read-only and never mutate cursor,
-        rolling buffer, pending candidate, miss counters, or ``tracking_state``.
+    def _should_advance_from_current(self, effective_cursor: int) -> bool:
+        """Advances smoothly when progress >= advance_tail_ratio OR final distinctive token spoken."""
+        if self.current_index + 1 >= len(self.sentences):
+            return False
+        s_start, s_end = self._sent_ranges[self.current_index]
+        sent_len = max(1, s_end - s_start)
+        progress = (effective_cursor - s_start) / float(sent_len)
+        if progress >= self.advance_tail_ratio and (s_end - effective_cursor) <= 2:
+            return True
+        last_dist = self._sent_last_dist_pos[self.current_index]
+        if last_dist is not None and effective_cursor > last_dist and progress >= 0.72:
+            return True
+        return False
+
+    def _has_next_boundary_entry(self, chunk_tokens: list[str]) -> bool:
+        """Detects when speech clearly crosses into the opening tokens of current + 1."""
+        next_idx = self.current_index + 1
+        if next_idx >= len(self.sentences):
+            return False
+        next_tokens = self._sent_tokens[next_idx]
+        if not next_tokens:
+            return False
+        opening = next_tokens[: min(6, len(next_tokens))]
+        is_cjk = self._is_cjk_dominant(chunk_tokens)
+        if is_cjk:
+            op_set = set(opening)
+            hits = sum(1 for t in chunk_tokens if t in op_set)
+            dist_hits = sum(1 for t in chunk_tokens if t in op_set and t not in _ALL_PARTICLE_CHARS)
+            return hits >= 3 and dist_hits >= 2
+        op_content = {t for t in opening if not _is_stopword_or_particle(t)}
+        matched = {t for t in chunk_tokens if t in op_content}
+        return len(matched) >= 2
+
+    def process_transcript(self, spoken_text: str, *, is_final: bool = True) -> TeleprompterCue:
+        """Processes a spoken utterance with bidirectional nearby tracking and hysteresis.
+
+        Interim hypotheses (``is_final=False``) are strictly read-only and never mutate state.
         """
         if not self.sentences or not self._stream_tokens:
             return TeleprompterCue(
@@ -832,37 +938,31 @@ class ForgivingTeleprompterMatcher:
                 tracking_state=self.tracking_state,
                 jumped_from=None,
                 jump_epoch=self.jump_epoch,
+                intra_sentence_progress=0.0,
+                matched_token_index=None,
             )
 
         if not is_final:
-            return TeleprompterCue(
-                current_index=self.current_index,
-                next_index=self.next_index,
+            return self._make_cue(
                 matched_text="",
                 confidence=0.0,
                 off_script=(self.tracking_state != "tracking"),
-                tracking_state=self.tracking_state,
                 jumped_from=None,
-                jump_epoch=self.jump_epoch,
             )
 
         chunk_tokens = _extract_stream_tokens(spoken_text, self.language)
         if len(chunk_tokens) < 2:
-            return TeleprompterCue(
-                current_index=self.current_index,
-                next_index=self.next_index,
+            return self._make_cue(
                 matched_text="",
                 confidence=0.0,
                 off_script=True,
-                tracking_state=self.tracking_state,
                 jumped_from=None,
-                jump_epoch=self.jump_epoch,
             )
 
+        now_ts = time.monotonic()
         self._final_step += 1
 
-        # 1. Local reading window: unfinished tail of previous (if cursor is still inside it),
-        #    current sentence (allowing repeats inside current), and next sentence (+1).
+        # 1. Forward local window: current sentence (allowing repeats) and next sentence (+1)
         cur_start, _cur_end = self._sent_ranges[self.current_index]
         if self.current_index > 0 and self._token_cursor < cur_start:
             prev_start = self._sent_ranges[self.current_index - 1][0]
@@ -879,9 +979,11 @@ class ForgivingTeleprompterMatcher:
             allow_leading_trim=True,
         )
 
-        # Rolling speech buffer continuation for phrases split across adjacent chunks
+        # Rolling speech buffer continuation (deduplicated across overlapping sliding frames)
         if self._recent_tokens and best_eval.score >= 0.25:
-            combined = (list(self._recent_tokens) + chunk_tokens)[-self._rolling_buffer_size :]
+            combined = _merge_overlapping_tokens(self._recent_tokens, chunk_tokens)[
+                -self._rolling_buffer_size :
+            ]
             buf_start = max(local_start, self._token_cursor - len(self._recent_tokens))
             buf_eval, b_start, b_end = self._find_best_span(combined, buf_start, local_end)
             if b_end > self._token_cursor and buf_eval.score > best_eval.score + 0.03:
@@ -892,13 +994,14 @@ class ForgivingTeleprompterMatcher:
         local_matched = False
         if m_end > m_start and best_eval.score > 0.0:
             trimmed_end = self._trim_span_end(match_tokens, m_start, m_end)
-            hit_sent = self._stream_sent_idx[max(0, min(len(self._stream_sent_idx) - 1, trimmed_end - 1))]
+            hit_sent = self._stream_sent_idx[
+                max(0, min(len(self._stream_sent_idx) - 1, trimmed_end - 1))
+            ]
             threshold = self._local_threshold(best_eval, match_tokens, hit_sent)
             ev_sent = min(max(hit_sent, 0), len(self.sentences) - 1)
             if best_eval.score >= threshold and self._has_content_evidence(
-                best_eval, ev_sent, for_jump=False
+                best_eval, ev_sent, for_jump=False, allow_short_adjacent=True
             ):
-                # Re-verify evidence directly on chunk_tokens if rolling buffer inflated score
                 if match_tokens is not chunk_tokens and best_eval.is_cjk:
                     direct_ev = self._evaluate_span(chunk_tokens, self._stream_tokens[m_start:m_end])
                     local_matched = direct_ev.score >= 0.30
@@ -909,9 +1012,10 @@ class ForgivingTeleprompterMatcher:
             trimmed_end = self._trim_span_end(match_tokens, m_start, m_end)
             effective_cursor = max(self._token_cursor, trimmed_end)
             self._token_cursor = effective_cursor
-            self._recent_tokens.extend(chunk_tokens)
+            self._append_recent_tokens(chunk_tokens, now_ts)
             self._consecutive_misses = 0
             self._pending_candidate = None
+            self._pending_nearby = None
             self.tracking_state = "tracking"
 
             hit_sent = self._stream_sent_idx[
@@ -919,53 +1023,39 @@ class ForgivingTeleprompterMatcher:
             ]
             if hit_sent > self.current_index:
                 self.current_index = min(self.current_index + 1, len(self.sentences) - 1)
-            elif hit_sent == self.current_index:
-                s_start, s_end = self._sent_ranges[self.current_index]
-                sent_len = max(1, s_end - s_start)
-                progress = (effective_cursor - s_start) / float(sent_len)
-                if (
-                    progress >= self.advance_tail_ratio
-                    and (s_end - effective_cursor) <= 1
-                    and self.current_index + 1 < len(self.sentences)
-                ):
-                    self.current_index = self.current_index + 1
+            elif hit_sent == self.current_index and (
+                self._should_advance_from_current(effective_cursor)
+                or self._has_next_boundary_entry(chunk_tokens)
+            ):
+                self.current_index = min(self.current_index + 1, len(self.sentences) - 1)
 
-            return TeleprompterCue(
-                current_index=self.current_index,
-                next_index=self.next_index,
+            return self._make_cue(
                 matched_text=self.sentences[self.current_index],
                 confidence=best_eval.score,
                 off_script=False,
-                tracking_state="tracking",
                 jumped_from=None,
-                jump_epoch=self.jump_epoch,
+                cursor_pos=effective_cursor,
             )
 
-        # 2. Local window missed. Strict Lock mode never auto-skips (+2+) or auto-rewinds.
+        # 2. Strict Lock mode never auto-skips (+2+) or auto-rewinds (-1/-2)
         if self.tracking_mode == "strict_lock":
             self._consecutive_misses += 1
             if self._consecutive_misses >= 2:
-                self._recent_tokens.clear()
+                self._clear_recent_tokens()
             self._pending_candidate = None
+            self._pending_nearby = None
             self.tracking_state = "off_script"
-            return TeleprompterCue(
-                current_index=self.current_index,
-                next_index=self.next_index,
+            return self._make_cue(
                 matched_text="",
                 confidence=best_eval.score,
                 off_script=True,
-                tracking_state="off_script",
                 jumped_from=None,
-                jump_epoch=self.jump_epoch,
             )
 
-        # 3. Presentation mode — Step A: Check pending 2-chunk confirmation FIRST.
+        # 3. Presentation mode — Step A: Check pending far-jump 2-chunk confirmation FIRST.
         if self._pending_candidate is not None:
             cand_idx, cand_end_tok, proposed_at = self._pending_candidate
-            if (
-                self._final_step - proposed_at <= 2
-                and 0 <= cand_idx < len(self.sentences)
-            ):
+            if self._final_step - proposed_at <= 2 and 0 <= cand_idx < len(self.sentences):
                 confirm_start = self._sent_ranges[cand_idx][0]
                 confirm_end_idx = min(len(self.sentences) - 1, cand_idx + 1)
                 confirm_end = self._sent_ranges[confirm_end_idx][1]
@@ -990,81 +1080,135 @@ class ForgivingTeleprompterMatcher:
                         confirmed_sent_idx = min(
                             max(cand_idx, c_hit_sent), len(self.sentences) - 1
                         )
-                        if confirmed_sent_idx == cand_idx:
+                        if confirmed_sent_idx == cand_idx and cand_idx >= old_idx:
                             cs_start, cs_end = self._sent_ranges[cand_idx]
                             progress = (c_trimmed_end - cs_start) / float(max(1, cs_end - cs_start))
-                            # Only auto-advance from cand_idx on tail completion when jumping forward
                             if (
-                                cand_idx >= old_idx
-                                and progress >= self.advance_tail_ratio
+                                progress >= self.advance_tail_ratio
                                 and (cs_end - c_trimmed_end) <= 1
                                 and cand_idx + 1 < len(self.sentences)
                             ):
                                 confirmed_sent_idx = cand_idx + 1
                         self.current_index = confirmed_sent_idx
                         self._token_cursor = max(cand_end_tok, c_trimmed_end)
-                        self._recent_tokens.clear()
-                        self._recent_tokens.extend(chunk_tokens)
+                        self._clear_recent_tokens()
+                        self._append_recent_tokens(chunk_tokens, now_ts)
                         self._consecutive_misses = 0
                         self._pending_candidate = None
+                        self._pending_nearby = None
                         self.tracking_state = "tracking"
                         jumped_from = (
                             old_idx
-                            if (abs(self.current_index - old_idx) >= 3 or self.current_index < old_idx)
+                            if (
+                                abs(self.current_index - old_idx) >= 2
+                                or self.current_index < old_idx
+                            )
                             else None
                         )
-                        return TeleprompterCue(
-                            current_index=self.current_index,
-                            next_index=self.next_index,
+                        return self._make_cue(
                             matched_text=self.sentences[self.current_index],
                             confidence=c_eval.score,
                             off_script=False,
-                            tracking_state="tracking",
                             jumped_from=jumped_from,
-                            jump_epoch=self.jump_epoch,
                         )
             else:
                 self._pending_candidate = None
 
-        # 4. Presentation mode — Step B: Small forward skip (+2) with high content confidence.
-        skip2_idx = self.current_index + 2
-        if skip2_idx < len(self.sentences):
-            s2_start, s2_end = self._sent_ranges[skip2_idx]
-            s2_eval, sm_start, sm_end, s2_tokens = self._match_range_with_cross_sentence(
-                chunk_tokens,
-                s2_start,
-                s2_end,
-                allow_leading_trim=False,
-                proximity_ref=s2_start,
-            )
-            if (
-                sm_end > sm_start
-                and s2_eval.score >= 0.70
-                and self._has_content_evidence(
-                    s2_eval, skip2_idx, for_jump=True, strict_skip_two=True
+        # 4. Presentation mode — Step B: Unified Bidirectional Nearby Window
+        #    [max(0, current - lookbehind) .. min(N-1, current + lookahead)]
+        #    Handles catch-up (+2, +3) and backward repeat/rewind (-1, -2) including cross-sentence spans.
+        win_min = max(0, self.current_index - self.lookbehind_window)
+        win_max = min(len(self.sentences) - 1, self.current_index + self.lookahead_window)
+        nearby_targets = [
+            idx
+            for idx in range(win_min, win_max + 1)
+            if idx not in {self.current_index, self.current_index + 1}
+        ]
+
+        best_nearby_eval: _SpanEval | None = None
+        best_nearby_idx = -1
+        best_nearby_end = 0
+        best_nearby_strong = False
+        best_nearby_rank = -1.0
+
+        if nearby_targets:
+            # Score continuous bidirectional range (allowing cross-sentence spans)
+            n_start = self._sent_ranges[win_min][0]
+            n_end = self._sent_ranges[win_max][1]
+            # First score each nearby sentence range allowing cross-sentence spillover into next
+            for idx in nearby_targets:
+                r_start = self._sent_ranges[idx][0]
+                r_end = self._sent_ranges[min(win_max, idx + 1)][1]
+                nb_eval, nm_start, nm_end, nb_tokens = self._match_range_with_cross_sentence(
+                    chunk_tokens,
+                    max(n_start, r_start),
+                    min(n_end, r_end),
+                    allow_leading_trim=True,
+                    proximity_ref=r_start,
                 )
-            ):
-                trimmed_s2_end = self._trim_span_end(s2_tokens, sm_start, sm_end)
-                self.current_index = skip2_idx
-                self._token_cursor = trimmed_s2_end
-                self._recent_tokens.clear()
-                self._recent_tokens.extend(chunk_tokens)
+                if nm_end <= nm_start or nb_eval.score < 0.52:
+                    continue
+                trimmed_nb_end = self._trim_span_end(nb_tokens, nm_start, nm_end)
+                span_sent_end = self._stream_sent_idx[
+                    max(0, min(len(self._stream_sent_idx) - 1, trimmed_nb_end - 1))
+                ]
+                target_sent = span_sent_end if span_sent_end in nearby_targets else idx
+                # Prefer strong evidence matching target_sent directly
+                ev_strong = nb_eval.score >= 0.72 and self._has_content_evidence(
+                    nb_eval, target_sent, for_jump=True, allow_short_adjacent=True
+                )
+                ev_agree = nb_eval.score >= 0.52 and self._has_content_evidence(
+                    nb_eval, target_sent, for_jump=False, allow_short_adjacent=True
+                )
+                if not (ev_strong or ev_agree):
+                    continue
+                dist = abs(target_sent - self.current_index)
+                rank = nb_eval.score - dist * 0.015
+                if rank > best_nearby_rank:
+                    best_nearby_rank = rank
+                    best_nearby_eval = nb_eval
+                    best_nearby_idx = target_sent
+                    best_nearby_end = trimmed_nb_end
+                    best_nearby_strong = ev_strong
+
+        if best_nearby_idx >= 0 and best_nearby_eval is not None:
+            # Accept immediately on high-confidence distinctive phrase OR 2 consecutive agreeing frames
+            agreed_two_frames = (
+                self._pending_nearby is not None
+                and self._pending_nearby[0] == best_nearby_idx
+                and (self._final_step - self._pending_nearby[2]) <= 2
+            )
+            if best_nearby_strong or agreed_two_frames:
+                old_idx = self.current_index
+                self.current_index = best_nearby_idx
+                self._token_cursor = best_nearby_end
+                self._clear_recent_tokens()
+                self._append_recent_tokens(chunk_tokens, now_ts)
                 self._consecutive_misses = 0
                 self._pending_candidate = None
+                self._pending_nearby = None
                 self.tracking_state = "tracking"
-                return TeleprompterCue(
-                    current_index=self.current_index,
-                    next_index=self.next_index,
+                jumped_from = old_idx if self.current_index != old_idx else None
+                return self._make_cue(
                     matched_text=self.sentences[self.current_index],
-                    confidence=s2_eval.score,
+                    confidence=best_nearby_eval.score,
                     off_script=False,
-                    tracking_state="tracking",
-                    jumped_from=None,
-                    jump_epoch=self.jump_epoch,
+                    jumped_from=jumped_from,
                 )
+            # First moderate frame: stage nearby confirmation & wait for overlapping frame (~0.65s)
+            self._pending_nearby = (best_nearby_idx, best_nearby_end, self._final_step)
+            self.tracking_state = "relocking"
+            return self._make_cue(
+                matched_text="",
+                confidence=best_nearby_eval.score,
+                off_script=True,
+                jumped_from=None,
+            )
 
-        # 5. Presentation mode — Step C: Full-script background scan (Propose step).
-        excluded = {self.current_index, self.current_index + 1}
+        self._pending_nearby = None
+
+        # 5. Presentation mode — Step C: Full-script background scan for far jumps (|delta| >= 4).
+        excluded = set(range(win_min, win_max + 1))
         best_cand_rank = -1.0
         best_cand_idx = -1
         best_cand_score = 0.0
@@ -1085,50 +1229,40 @@ class ForgivingTeleprompterMatcher:
             if cm_end <= cm_start or cand_eval.score < 0.62:
                 continue
             c_trimmed_end = self._trim_span_end(cand_tokens, cm_start, cm_end)
-            # Ensure the matched span primarily belongs to sentence `idx`
-            span_sent = self._stream_sent_idx[
-                max(0, min(len(self._stream_sent_idx) - 1, cm_start))
+            # Allow cross-sentence spans to assign to the sentence holding the majority/end
+            end_sent = self._stream_sent_idx[
+                max(0, min(len(self._stream_sent_idx) - 1, c_trimmed_end - 1))
             ]
-            if span_sent != idx:
+            target_idx = end_sent if end_sent not in excluded else idx
+            if not self._has_content_evidence(cand_eval, target_idx, for_jump=True):
                 continue
-            if not self._has_content_evidence(cand_eval, idx, for_jump=True):
-                continue
-            dist = abs(idx - self.current_index)
+            dist = abs(target_idx - self.current_index)
             rank = cand_eval.score - min(0.05, dist * 0.002)
             if rank > best_cand_rank:
                 best_cand_rank = rank
-                best_cand_idx = idx
+                best_cand_idx = target_idx
                 best_cand_score = cand_eval.score
                 best_cand_end = c_trimmed_end
 
         self._consecutive_misses += 1
         if self._consecutive_misses >= 2:
-            self._recent_tokens.clear()
+            self._clear_recent_tokens()
 
         if best_cand_idx >= 0:
             self._pending_candidate = (best_cand_idx, best_cand_end, self._final_step)
             self.tracking_state = "relocking"
-            return TeleprompterCue(
-                current_index=self.current_index,
-                next_index=self.next_index,
+            return self._make_cue(
                 matched_text="",
                 confidence=best_cand_score,
                 off_script=True,
-                tracking_state="relocking",
                 jumped_from=None,
-                jump_epoch=self.jump_epoch,
             )
 
-        # No candidate matched: discard any unconfirmed pending proposal and report off-script.
         self._pending_candidate = None
         self.tracking_state = "off_script"
-        return TeleprompterCue(
-            current_index=self.current_index,
-            next_index=self.next_index,
+        return self._make_cue(
             matched_text="",
             confidence=best_eval.score,
             off_script=True,
-            tracking_state="off_script",
             jumped_from=None,
-            jump_epoch=self.jump_epoch,
         )

@@ -13,6 +13,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
+import httpx
 import uvicorn
 from fastapi import (
     FastAPI,
@@ -26,7 +27,7 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -35,7 +36,12 @@ from .agents.polishing_workflow import PolishingWorkflowService
 from .agents.wiki_agent import WikiAgentService
 from .audio.clips import save_uploaded_clip
 from .models.downloader import ModelDownloadManager
-from .models.router import HybridModelRouter, LocalNetworkViolationError, RouteDecision
+from .models.router import (
+    ContextLengthExceededError,
+    HybridModelRouter,
+    LocalNetworkViolationError,
+    RouteDecision,
+)
 from .models.server_manager import LocalServerManager
 from .teleprompter.engine import GeminiLiveSession, TeleprompterEngine
 from .teleprompter.matcher import (
@@ -50,7 +56,7 @@ from .templates_store import (
     list_templates,
     update_template,
 )
-from .wiki.service import PersonalWikiService
+from .wiki.service import NoteAlreadyIngestedError, NoteConflictError, PersonalWikiService
 from .wiki.summaries import generate_note_summary
 
 if not logging.getLogger().handlers:
@@ -172,6 +178,13 @@ class SystemShutdownRequest(BaseModel):
 
 class NoteSummaryRequest(BaseModel):
     provider_override: str | None = None
+
+
+class NoteUpdateRequest(BaseModel):
+    title: str | None = None
+    tags: list[str] | None = None
+    final_transcript: str | None = None
+    expected_sha256: str | None = None
 
 
 def _sse(event_name: str, payload: dict[str, Any]) -> str:
@@ -380,10 +393,22 @@ def create_app(
 
     # --- Health & Settings ---
 
+    @app.get("/api/health/live")
+    async def get_health_live() -> dict[str, Any]:
+        """Fast non-blocking liveness probe (zero downstream LLM/Whisper HTTP calls)."""
+        return {
+            "ready": True,
+            "app": "VoiceNoteTaker",
+            "version": __version__,
+            "port": config.APP_PORT,
+        }
+
     @app.get("/api/health")
     async def get_health() -> dict[str, Any]:
-        llm_status = await active_router.check_local_llm_health()
-        whisper_status = await active_router.check_whisper_health()
+        llm_status, whisper_status = await asyncio.gather(
+            active_router.check_local_llm_health(),
+            active_router.check_whisper_health(),
+        )
         tp_running = active_teleprompter.is_live_stt_running()
         available_local = active_teleprompter.resolve_local_live_engine()
         active_tp_engine = active_teleprompter.active_local_engine if tp_running else available_local
@@ -792,6 +817,36 @@ def create_app(
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @app.patch("/api/notes/{note_id}", response_model=None)
+    async def patch_note_endpoint(
+        note_id: str, req: NoteUpdateRequest
+    ) -> dict[str, Any] | JSONResponse:
+        try:
+            return active_wiki.update_note(
+                note_id,
+                title=req.title,
+                tags=req.tags,
+                final_transcript=req.final_transcript,
+                expected_sha256=req.expected_sha256,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except NoteAlreadyIngestedError as exc:
+            return JSONResponse(
+                status_code=409,
+                content={"detail": str(exc), "error_code": "note_already_ingested"},
+            )
+        except NoteConflictError as exc:
+            return JSONResponse(
+                status_code=412,
+                content={"detail": str(exc), "error_code": "conflict_sha256"},
+            )
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=422,
+                content={"detail": str(exc), "error_code": "validation_error"},
+            )
+
     @app.delete("/api/notes/{note_id}")
     async def delete_note_endpoint(note_id: str) -> dict[str, Any]:
         try:
@@ -1094,18 +1149,52 @@ def create_app(
 
     # --- Ask Wiki & Content Remixing ---
 
-    @app.post("/api/wiki/ask")
-    async def post_ask_wiki(req: AskWikiRequest) -> dict[str, Any]:
+    def _map_ask_wiki_error(exc: BaseException) -> tuple[int, str, str]:
+        if isinstance(exc, LocalNetworkViolationError):
+            return 403, str(exc), "local_network_violation"
+        if isinstance(exc, ContextLengthExceededError):
+            return (
+                422,
+                "The selected wiki passages exceeded the model context window. Try asking a more focused question.",
+                "context_length_exceeded",
+            )
+        if isinstance(exc, httpx.TimeoutException):
+            return (
+                504,
+                "The AI model timed out while answering your Ask Wiki request. Please retry.",
+                "upstream_timeout",
+            )
+        if isinstance(exc, httpx.HTTPStatusError):
+            status = exc.response.status_code if exc.response is not None else 0
+            return (
+                502,
+                f"Upstream AI server returned HTTP {status}. Check Settings or retry shortly.",
+                "upstream_http_error",
+            )
+        if isinstance(exc, ValueError):
+            return 400, str(exc), "bad_request"
+        return 502, str(exc) or "Ask Wiki request failed.", "ask_wiki_error"
+
+    @app.post("/api/wiki/ask", response_model=None)
+    async def post_ask_wiki(req: AskWikiRequest) -> dict[str, Any] | JSONResponse:
         try:
             return await active_wiki_agent.ask(
                 req.prompt,
                 mode=req.mode,
                 note_ids=req.note_ids,
             )
-        except LocalNetworkViolationError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (
+            LocalNetworkViolationError,
+            ContextLengthExceededError,
+            httpx.HTTPStatusError,
+            httpx.TimeoutException,
+            ValueError,
+        ) as exc:
+            status_code, detail, error_code = _map_ask_wiki_error(exc)
+            return JSONResponse(
+                status_code=status_code,
+                content={"detail": detail, "error_code": error_code},
+            )
 
     @app.post("/api/wiki/ask/stream")
     async def post_ask_wiki_stream(req: AskWikiRequest) -> StreamingResponse:
@@ -1119,7 +1208,8 @@ def create_app(
                     evt_name = str(item.get("event") or "message")
                     yield _sse(evt_name, item)
             except Exception as exc:
-                yield _sse("error", {"detail": str(exc)})
+                _status_code, detail, error_code = _map_ask_wiki_error(exc)
+                yield _sse("error", {"detail": detail, "error_code": error_code})
 
         return StreamingResponse(
             _events(),
@@ -1773,6 +1863,15 @@ def create_app(
                             )
                             active_engine = active_teleprompter.active_local_engine
                             _ensure_local_worker()
+                            if active_teleprompter.last_fallback_notice:
+                                await _safe_send(
+                                    {
+                                        "type": "notice",
+                                        "code": "stt_fallback_whisper_tiny",
+                                        "engine": active_engine,
+                                        "message": active_teleprompter.last_fallback_notice,
+                                    }
+                                )
                             await _safe_send(
                                 _build_cue_payload(
                                     TeleprompterCue(

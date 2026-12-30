@@ -172,6 +172,10 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
     fromIndex: number;
     toIndex: number;
   } | null>(null);
+  const [directionPill, setDirectionPill] = useState<{
+    delta: number;
+  } | null>(null);
+  const [intraProgress, setIntraProgress] = useState(0);
   const [showControls, setShowControls] = useState(true);
 
   // Readability controls
@@ -200,6 +204,8 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
   const autoScrollTimerRef = useRef<number | null>(null);
   const jumpEpochRef = useRef(0);
   const undoTimerRef = useRef<number | null>(null);
+  const directionTimerRef = useRef<number | null>(null);
+  const manualCooldownUntilRef = useRef(0);
 
   const clearUndoJump = useCallback(() => {
     if (undoTimerRef.current !== null) {
@@ -207,6 +213,18 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
       undoTimerRef.current = null;
     }
     setUndoJumpTarget(null);
+  }, []);
+
+  const showDirectionPill = useCallback((delta: number) => {
+    if (delta === 0) return;
+    if (directionTimerRef.current !== null) {
+      window.clearTimeout(directionTimerRef.current);
+    }
+    setDirectionPill({ delta });
+    directionTimerRef.current = window.setTimeout(() => {
+      directionTimerRef.current = null;
+      setDirectionPill(null);
+    }, 1500);
   }, []);
 
   const language: SpeakingLanguage = target?.language ?? 'en';
@@ -323,6 +341,7 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
       stopVoiceTracking();
       if (autoScrollTimerRef.current) window.clearInterval(autoScrollTimerRef.current);
       if (undoTimerRef.current !== null) window.clearTimeout(undoTimerRef.current);
+      if (directionTimerRef.current !== null) window.clearTimeout(directionTimerRef.current);
     };
   }, [stopVoiceTracking]);
 
@@ -351,7 +370,7 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
 
       const tap = createLiveAudioTap(stream, {
         mode: initialMode,
-        profile: 'teleprompter',
+        profile: initialMode === 'gemini-live' ? 'teleprompter' : 'teleprompter-sliding',
         onChunk: (wavBuffer) => {
           if (wsRef.current === ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 256_000) {
             ws.send(wavBuffer);
@@ -512,15 +531,28 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
             if (typeof msg.jump_epoch === 'number') {
               jumpEpochRef.current = Math.max(jumpEpochRef.current, msg.jump_epoch);
             }
-            setCurrentIndex(msg.current_index);
-            setNextIndex(msg.next_index);
+            // Honor 500ms manual click/key jump cooldown so manual override never fights tracking
+            const inManualCooldown = Date.now() < manualCooldownUntilRef.current;
+            if (!inManualCooldown) {
+              setCurrentIndex(msg.current_index);
+              setNextIndex(msg.next_index);
+              if (typeof msg.intra_sentence_progress === 'number') {
+                setIntraProgress(Math.max(0, Math.min(1, msg.intra_sentence_progress)));
+              }
+            }
             setTrackingState(
               msg.tracking_state ?? (msg.off_script ? 'off_script' : 'tracking'),
             );
             if (msg.tracking_mode === 'presentation' || msg.tracking_mode === 'strict_lock') {
               setTrackingMode(msg.tracking_mode);
             }
-            if (typeof msg.jumped_from === 'number' && msg.jumped_from !== msg.current_index) {
+            if (
+              !inManualCooldown &&
+              typeof msg.jumped_from === 'number' &&
+              msg.jumped_from !== msg.current_index
+            ) {
+              const delta = msg.current_index - msg.jumped_from;
+              showDirectionPill(delta);
               if (undoTimerRef.current !== null) {
                 window.clearTimeout(undoTimerRef.current);
               }
@@ -580,7 +612,10 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
             }
           } else if (msg.type === 'notice') {
             setFallbackNotice(msg.message || t('teleprompter.cloudFallbackNotice'));
-            if (msg.code === 'cloud_fallback_local') {
+            if (
+              msg.code === 'cloud_fallback_local' ||
+              msg.code === 'stt_fallback_whisper_tiny'
+            ) {
               const fallbackEng = msg.engine;
               const fallbackMode: LiveAudioMode =
                 fallbackEng && fallbackEng.toLowerCase().includes('whisper')
@@ -680,7 +715,9 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
     (idx: number) => {
       const clamped = Math.max(0, Math.min(sentences.length - 1, idx));
       jumpEpochRef.current += 1;
+      manualCooldownUntilRef.current = Date.now() + 500;
       clearUndoJump();
+      setIntraProgress(0);
       setTrackingState('tracking');
       setCurrentIndex(clamped);
       setNextIndex(Math.min(sentences.length - 1, clamped + 1));
@@ -1010,8 +1047,13 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
         </div>
       </div>
 
-      {/* Live Heard Snippet, Undo Jump Pill, Inline Error & Dismissible Fallback Notice Strip */}
-      {(heardText || interimHeardText || undoJumpTarget || fallbackNotice || trackerError) && (
+      {/* Live Heard Snippet, Direction Pill, Undo Jump Pill, Inline Error & Dismissible Fallback Notice Strip */}
+      {(heardText ||
+        interimHeardText ||
+        directionPill ||
+        undoJumpTarget ||
+        fallbackNotice ||
+        trackerError) && (
         <div
           className={`flex flex-wrap items-center justify-between gap-2 border-b border-white/10 ${themeStyles.bar} px-4 py-1.5 text-xs`}
         >
@@ -1032,6 +1074,20 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
               <span className="text-[#a8dadc]/85">{t('teleprompter.speechDetected')}</span>
             )}
           </div>
+          {directionPill && (
+            <div
+              role="status"
+              aria-live="polite"
+              data-testid="teleprompter-direction-pill"
+              className="inline-flex items-center gap-1 rounded-[4px] border border-[#a8dadc]/50 bg-[#2d8b8b]/40 px-2.5 py-0.5 text-[11px] font-medium text-white transition-opacity"
+            >
+              <span>
+                {directionPill.delta > 0
+                  ? t('teleprompter.caughtUpPill', { count: directionPill.delta })
+                  : t('teleprompter.steppedBackPill', { count: Math.abs(directionPill.delta) })}
+              </span>
+            </div>
+          )}
           {undoJumpTarget && (
             <div
               role="status"
@@ -1306,6 +1362,17 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
                   </span>
                 )}
                 <span>{s.text}</span>
+                {isCurrent && intraProgress > 0 && s.text.length >= 45 && (
+                  <span
+                    aria-hidden="true"
+                    className="mt-2 block h-1 w-full overflow-hidden rounded-full bg-white/10"
+                  >
+                    <span
+                      className="block h-full rounded-full bg-[#a8dadc]/75 transition-all duration-300"
+                      style={{ width: `${Math.round(intraProgress * 100)}%` }}
+                    />
+                  </span>
+                )}
               </button>
             );
           })}

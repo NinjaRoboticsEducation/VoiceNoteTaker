@@ -144,7 +144,12 @@ else
   # CPU-only 32 GB x86_64 default: keep KV cache RAM & cold-load time lean
   CTX_SIZE="${LLAMA_CTX_SIZE:-16384}"
 fi
-PARALLEL="${LLAMA_PARALLEL:-2}"
+if [[ "$ARCH" == "arm64" && "$RAM_GB" -ge 32 ]]; then
+  PARALLEL="${LLAMA_PARALLEL:-2}"
+else
+  # Single-slot default on CPU-only x86_64 and <=20GB hosts doubles usable per-slot ctx
+  PARALLEL="${LLAMA_PARALLEL:-1}"
+fi
 
 echo "Starting VoiceNoteTaker llama-server on http://127.0.0.1:${LLAMA_PORT}..."
 echo "Model: $MODEL_PATH (alias: $MODEL_ALIAS) · ctx=$CTX_SIZE · parallel=$PARALLEL · threads=$THREADS · $ACCEL_NOTE"

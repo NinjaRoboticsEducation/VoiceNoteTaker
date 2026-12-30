@@ -46,9 +46,11 @@ def test_forgiving_teleprompter_multilingual_alignment() -> None:
     assert cue2.current_index == 2
     assert cue2.next_index == 2
 
-    # Repeating old line from sentence 0 NEVER jumps backward
-    no_back = matcher.process_transcript("welcome back to the channel")
-    assert no_back.current_index == 2
+    # Bidirectional nearby rewind (-2) smoothly steps back when speaker repeats an earlier line
+    back_cue = matcher.process_transcript("welcome back to the channel")
+    assert back_cue.off_script is False
+    assert back_cue.current_index == 0
+    assert back_cue.jumped_from == 2
 
     # 2. Japanese
     ja_sentences = split_script_sentences(
@@ -138,6 +140,12 @@ async def test_fastapi_endpoints_ask_wiki_and_teleprompter_ws(
     )
 
     with TestClient(app) as client:
+        live = client.get("/api/health/live")
+        assert live.status_code == 200
+        assert live.json()["ready"] is True
+        assert live.json()["app"] == "VoiceNoteTaker"
+        assert live.json()["port"] == 8810
+
         health = client.get("/api/health")
         assert health.status_code == 200
         assert health.json()["ready"] is True

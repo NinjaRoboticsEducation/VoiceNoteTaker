@@ -5,17 +5,19 @@ from __future__ import annotations
 import io
 import struct
 import tarfile
+import threading
 import wave
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from voicenotetaker import config
 from voicenotetaker.audio.live import clean_sensevoice_output
-from voicenotetaker.audio.sensevoice_worker import create_worker_app, decode_wav_to_float_samples
+from voicenotetaker.audio.sensevoice_worker import create_worker_server, decode_wav_to_float_samples
 from voicenotetaker.main import create_app
 from voicenotetaker.models.downloader import safe_extract_tar_bz2
 from voicenotetaker.models.router import HybridModelRouter
@@ -374,35 +376,44 @@ def test_sensevoice_worker_wav_decoder_and_mocked_endpoints() -> None:
         def decode_stream(self, _stream: _FakeStream) -> None:
             pass
 
-    app = create_worker_app(_FakeRecognizer())
-    with TestClient(app) as client:
-        h = client.get("/")
-        assert h.status_code == 200
-        assert h.json() == {
-            "status": "ok",
-            "engine": "local-sensevoice",
-            "model": "sensevoice-small-int8",
-        }
+    server = create_worker_server(_FakeRecognizer(), host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        with httpx.Client(timeout=5.0) as client:
+            h = client.get(f"{base_url}/")
+            assert h.status_code == 200
+            assert h.json() == {
+                "status": "ok",
+                "engine": "local-sensevoice",
+                "model": "sensevoice-small-int8",
+            }
 
-        # Pure silence skips recognizer decode and returns empty text
-        r_silent = client.post(
-            "/v1/audio/transcriptions",
-            data={"language": "ja"},
-            files={"file": ("silence.wav", silent_wav, "audio/wav")},
-        )
-        assert r_silent.status_code == 200
-        assert r_silent.json()["text"] == ""
-        assert decoded_calls == []
+            # Pure silence skips recognizer decode and returns empty text
+            r_silent = client.post(
+                f"{base_url}/v1/audio/transcriptions",
+                data={"language": "ja"},
+                files={"file": ("silence.wav", silent_wav, "audio/wav")},
+            )
+            assert r_silent.status_code == 200
+            assert r_silent.json()["text"] == ""
+            assert decoded_calls == []
 
-        # Non-zero audio calls recognizer and reports latency_ms
-        r_loud = client.post(
-            "/v1/audio/transcriptions",
-            data={"language": "ja"},
-            files={"file": ("clip.wav", loud_wav, "audio/wav")},
-        )
-        assert r_loud.status_code == 200
-        body = r_loud.json()
-        assert body["engine"] == "local-sensevoice"
-        assert "テスト" in body["text"]
-        assert isinstance(body["latency_ms"], (int, float))
-        assert decoded_calls == [(16000, 4)]
+            # Non-zero audio calls recognizer and reports latency_ms
+            r_loud = client.post(
+                f"{base_url}/v1/audio/transcriptions",
+                data={"language": "ja"},
+                files={"file": ("clip.wav", loud_wav, "audio/wav")},
+            )
+            assert r_loud.status_code == 200
+            body = r_loud.json()
+            assert body["engine"] == "local-sensevoice"
+            assert "テスト" in body["text"]
+            assert isinstance(body["latency_ms"], (int, float))
+            assert decoded_calls == [(16000, 4)]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)

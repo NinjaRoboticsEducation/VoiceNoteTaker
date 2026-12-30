@@ -138,6 +138,7 @@ class TeleprompterEngine:
         self._tiny_lock = threading.RLock()
         self._tiny_consumers: set[str] = set()
         self.active_local_engine: LocalLiveEngineName = resolve_local_live_engine()
+        self.last_fallback_notice: str | None = None
 
     @staticmethod
     def resolve_local_live_engine() -> LocalLiveEngineName:
@@ -243,7 +244,7 @@ class TeleprompterEngine:
         config.clear_owned_pid("whisper_tiny")
         config.write_owned_pid("live_stt", self._proc.pid)
 
-        deadline = time.monotonic() + 15.0
+        deadline = time.monotonic() + 45.0
         while time.monotonic() < deadline:
             if self._proc.poll() is not None:
                 logger.warning(
@@ -333,10 +334,13 @@ class TeleprompterEngine:
             if preferred == ENGINE_SENSEVOICE:
                 if self._start_sensevoice_unlocked():
                     self.active_local_engine = ENGINE_SENSEVOICE
+                    self.last_fallback_notice = None
                     return True
-                logger.warning(
+                notice_msg = (
                     "SenseVoice failed to start; falling back automatically to local whisper-tiny."
                 )
+                self.last_fallback_notice = notice_msg
+                logger.warning(notice_msg)
 
             if self._start_whisper_tiny_unlocked():
                 self.active_local_engine = ENGINE_WHISPER_TINY

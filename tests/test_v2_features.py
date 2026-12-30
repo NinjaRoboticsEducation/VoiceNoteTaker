@@ -127,7 +127,7 @@ def test_matcher_backward_overlap_tail_anchor_skip_recovery_and_interim() -> Non
         "Eleventh we roll the main camera and start recording now.",
     ]
     matcher = ForgivingTeleprompterMatcher(sentences, language="en")
-    assert matcher.lookahead_window == 5
+    assert matcher.lookahead_window == 3
 
     # 1. Backward overlap tolerance: speaking tokens overlapping behind cursor still matches
     c1 = matcher.process_transcript("welcome everyone back to our studio desk today")

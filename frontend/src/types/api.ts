@@ -227,9 +227,19 @@ export interface SavedNoteSummary {
   summary: string;
   ingestion_status: IngestionStatus;
   locked: boolean;
+  editable?: boolean;
+  content_sha256?: string;
+  updated_at?: string;
   word_count: number;
   has_summary?: boolean;
   ai_tldr?: string;
+}
+
+export interface NoteUpdatePayload {
+  title?: string;
+  tags?: string[];
+  final_transcript?: string;
+  expected_sha256?: string;
 }
 
 export interface SavedNoteDetail extends SavedNoteSummary {
@@ -403,6 +413,8 @@ export interface TeleprompterCueMessage {
   jumped_from?: number | null;
   jump_epoch?: number;
   tracking_mode?: 'presentation' | 'strict_lock';
+  intra_sentence_progress?: number;
+  matched_token_index?: number | null;
 }
 
 export interface TeleprompterNoticeMessage {

@@ -29,6 +29,24 @@ ProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
 NoticeCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
 
+class NoteAlreadyIngestedError(RuntimeError):
+    """Raised when attempting to modify a raw note that has already been ingested."""
+
+
+class NoteConflictError(RuntimeError):
+    """Raised when an optimistic concurrency SHA-256 precondition fails."""
+
+
+def _sanitize_note_id(note_id: str) -> str:
+    raw = (note_id or "").strip()
+    if not raw or "/" in raw or "\\" in raw or ".." in raw or "\x00" in raw:
+        raise ValueError(f"Invalid note ID: '{note_id}'")
+    safe = Path(raw).name
+    if safe != raw or safe in {".", ".."}:
+        raise ValueError(f"Invalid note ID: '{note_id}'")
+    return safe
+
+
 def _load_llmwiki(wiki_root: Path) -> Any:
     """Loads the bundled llmwiki package from data/notes_wiki/src."""
     src_path = str((wiki_root / "src").resolve())
@@ -195,7 +213,7 @@ class PersonalWikiService:
         draft_id: str | None = None,
         note_id: str | None = None,
     ) -> dict[str, Any]:
-        """Saves a finalized note ONLY to raw/notes/<id>.md, locks 0444, and deletes draft audio.
+        """Saves a finalized note ONLY to raw/notes/<id>.md (0644 writable until ingested).
 
         Never performs automatic wiki ingestion.
         """
@@ -256,7 +274,7 @@ class PersonalWikiService:
             written = target_path.read_text(encoding="utf-8")
             if written != markdown:
                 raise OSError("Written note content failed verification.")
-            os.chmod(target_path, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+            os.chmod(target_path, 0o644)
         except Exception:
             tmp_path.unlink(missing_ok=True)
             raise
@@ -313,7 +331,8 @@ class PersonalWikiService:
 
             rel = f"raw/notes/{path.name}"
             rec = catalog.get(rel)
-            is_ingested = bool(rec and rec.get("current_status") == "ingested")
+            ref_exists = (self.wiki_dir / "wiki" / "references" / f"{note_id}.md").is_file()
+            is_ingested = bool((rec and rec.get("current_status") == "ingested") or ref_exists)
             status_str = "ingested" if is_ingested else "not_ingested"
 
             if language and lang != language:
@@ -328,11 +347,12 @@ class PersonalWikiService:
                     continue
 
             transcript = _extract_final_transcript(body)
+            content_sha = compute_content_sha256(transcript)
             word_count = len(transcript.split()) if lang == "en" else len(transcript.replace(" ", ""))
             locked = (path.stat().st_mode & 0o222) == 0
             sidecar = load_note_summary(
                 note_id,
-                expected_sha256=compute_content_sha256(transcript),
+                expected_sha256=content_sha,
             )
 
             summary_dict = NoteSummary(
@@ -347,6 +367,10 @@ class PersonalWikiService:
                 locked=locked,
                 word_count=word_count,
             ).to_dict()
+            summary_dict["editable"] = not is_ingested
+            summary_dict["content_sha256"] = content_sha
+            if meta.get("updated_at"):
+                summary_dict["updated_at"] = str(meta["updated_at"])
             summary_dict["has_summary"] = sidecar is not None
             summary_dict["ai_tldr"] = str(sidecar.get("tldr") or "") if sidecar else ""
             ranked_items.append((_parse_iso_sort_key(date_str), path.name, summary_dict))
@@ -365,20 +389,21 @@ class PersonalWikiService:
         catalog = self._catalog_records_by_path()
         rel = f"raw/notes/{path.name}"
         rec = catalog.get(rel)
-        is_ingested = bool(rec and rec.get("current_status") == "ingested")
         ref_rel = f"wiki/references/{safe_id}.md"
         ref_exists = (self.wiki_dir / ref_rel).is_file()
+        is_ingested = bool((rec and rec.get("current_status") == "ingested") or ref_exists)
         transcript = _extract_final_transcript(body)
+        content_sha = compute_content_sha256(transcript)
         lang = str(meta.get("language") or "en")
         word_count = len(transcript.split()) if lang == "en" else len(transcript.replace(" ", ""))
         locked = (path.stat().st_mode & 0o222) == 0
         resolved_note_id = str(meta.get("id") or safe_id)
         ai_summary = load_note_summary(
             resolved_note_id,
-            expected_sha256=compute_content_sha256(transcript),
+            expected_sha256=content_sha,
         )
 
-        return {
+        result: dict[str, Any] = {
             "id": resolved_note_id,
             "title": str(meta.get("title") or safe_id),
             "date": str(meta.get("date") or ""),
@@ -388,6 +413,8 @@ class PersonalWikiService:
             "summary": str(meta.get("summary") or ""),
             "ingestion_status": "ingested" if is_ingested else "not_ingested",
             "locked": locked,
+            "editable": not is_ingested,
+            "content_sha256": content_sha,
             "word_count": word_count,
             "raw_markdown": raw_text,
             "final_transcript": transcript,
@@ -395,6 +422,157 @@ class PersonalWikiService:
             "wiki_reference_path": ref_rel if ref_exists else None,
             "ai_summary": ai_summary,
         }
+        if meta.get("updated_at"):
+            result["updated_at"] = str(meta["updated_at"])
+        return result
+
+    def update_note(
+        self,
+        note_id: str,
+        *,
+        title: str | None = None,
+        tags: list[str] | None = None,
+        final_transcript: str | None = None,
+        expected_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """Updates an un-ingested raw note atomically while preserving unknown frontmatter.
+
+        Rejects any note marked ingested in raw/_catalog/ OR having wiki/references/<id>.md.
+        """
+        safe_id = _sanitize_note_id(note_id)
+        if title is None and tags is None and final_transcript is None:
+            raise ValueError("Provide at least one field to update: title, tags, or final_transcript.")
+
+        root = self.ensure_initialized()
+        raw_notes_resolved = self.raw_notes_dir.resolve()
+        raw_path = self.raw_notes_dir / f"{safe_id}.md"
+        if raw_path.is_symlink():
+            raise ValueError(f"Refusing to modify symlinked note '{safe_id}'.")
+        resolved_path = raw_path.resolve()
+        if not resolved_path.is_relative_to(raw_notes_resolved):
+            raise ValueError(f"Invalid note path for '{safe_id}'.")
+        if not resolved_path.is_file():
+            raise FileNotFoundError(f"Note '{note_id}' not found.")
+
+        catalog = self._catalog_records_by_path()
+        rel = f"raw/notes/{safe_id}.md"
+        rec = catalog.get(rel)
+        ref_exists = (root / "wiki" / "references" / f"{safe_id}.md").is_file()
+        if (rec and rec.get("current_status") == "ingested") or ref_exists:
+            raise NoteAlreadyIngestedError(
+                f"Note '{safe_id}' is already ingested into the wiki and cannot be edited."
+            )
+
+        old_raw = resolved_path.read_text(encoding="utf-8")
+        meta, body = _split_frontmatter(old_raw)
+        old_transcript = _extract_final_transcript(body)
+        old_sha = compute_content_sha256(old_transcript)
+
+        if expected_sha256 is not None and expected_sha256.strip() and expected_sha256.strip() != old_sha:
+            raise NoteConflictError(
+                f"Note '{safe_id}' was modified concurrently (expected SHA-256 mismatch)."
+            )
+
+        new_title = str(meta.get("title") or safe_id)
+        if title is not None:
+            clean_title = title.strip()
+            if not clean_title or len(clean_title) > 200:
+                raise ValueError("Title must be between 1 and 200 characters.")
+            new_title = clean_title
+            meta["title"] = new_title
+
+        if tags is not None:
+            if not isinstance(tags, list):
+                raise ValueError("Tags must be a list of strings.")
+            deduped: list[str] = []
+            seen_lower: set[str] = set()
+            for item in tags:
+                tag_str = str(item).strip()
+                if not tag_str:
+                    continue
+                if len(tag_str) > 60:
+                    raise ValueError(f"Tag exceeds 60 characters: '{tag_str[:24]}...'")
+                key = tag_str.lower()
+                if key not in seen_lower:
+                    seen_lower.add(key)
+                    deduped.append(tag_str)
+            if len(deduped) > 25:
+                raise ValueError("A note may have at most 25 tags.")
+            meta["tags"] = deduped
+
+        new_transcript = old_transcript
+        if final_transcript is not None:
+            clean_body = final_transcript.strip()
+            if not clean_body or len(clean_body) > 500_000:
+                raise ValueError("Note content must be between 1 and 500,000 characters.")
+            new_transcript = clean_body
+
+        # Stamp updated_at and preserve all other frontmatter keys
+        meta.setdefault("id", safe_id)
+        meta["updated_at"] = (
+            datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        )
+
+        yaml_block = yaml.safe_dump(
+            meta,
+            sort_keys=False,
+            allow_unicode=True,
+            default_flow_style=False,
+        ).rstrip()
+        markdown = f"---\n{yaml_block}\n---\n\n# {new_title}\n\n## Final Transcript\n\n{new_transcript}\n"
+
+        # Backward compatibility: unlock older un-ingested 0444 notes before atomic replace
+        current_mode = stat.S_IMODE(resolved_path.stat().st_mode)
+        if (current_mode & 0o200) == 0:
+            os.chmod(resolved_path, 0o644)
+
+        tmp_path = self.raw_notes_dir / f".{safe_id}.{uuid.uuid4().hex[:6]}.tmp"
+        try:
+            with tmp_path.open("w", encoding="utf-8") as fh:
+                fh.write(markdown)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp_path, 0o644)
+            os.replace(tmp_path, resolved_path)
+            if resolved_path.read_text(encoding="utf-8") != markdown:
+                raise OSError("Updated note content failed verification.")
+            os.chmod(resolved_path, 0o644)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+        # Invalidate stale AI quick-recall summary sidecar when transcript changed
+        new_sha = compute_content_sha256(new_transcript)
+        if new_sha != old_sha:
+            delete_note_summary(safe_id)
+
+        # Refresh pending catalog record hash if one exists (never touching ingested records)
+        if rec and rec.get("current_status") != "ingested":
+            try:
+                lw = _load_llmwiki(root)
+                cfg = lw["config"].Config.load(root)
+                src_id = str(rec.get("id") or "").strip()
+                if src_id:
+                    cat_file = cfg.catalog_root / f"{src_id}.yaml"
+                    if cat_file.is_file():
+                        cat_data = yaml.safe_load(cat_file.read_text(encoding="utf-8")) or {}
+                        if isinstance(cat_data, dict):
+                            cat_data["content_hash"] = lw["paths"].sha256_file(resolved_path)
+                            cat_data["title"] = new_title
+                            cat_file.write_text(
+                                yaml.safe_dump(
+                                    cat_data,
+                                    sort_keys=False,
+                                    allow_unicode=True,
+                                    default_flow_style=False,
+                                ),
+                                encoding="utf-8",
+                            )
+                            lw["sources"].rebuild_catalog_index(cfg)
+            except Exception as exc:
+                logger.warning("Failed to refresh pending catalog hash for %s: %s", safe_id, exc)
+
+        return self.get_note(safe_id)
 
     async def ingest_note(
         self,
@@ -502,6 +680,12 @@ class PersonalWikiService:
         }
         lw["plans"].validate_plan(cfg, plan, check_hashes=True)
         lw["transactions"].apply_plan(cfg, plan, approved=True)
+
+        # Permanently lock raw note to read-only 0444 upon successful wiki ingestion
+        try:
+            os.chmod(note_path, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+        except OSError as exc:
+            logger.warning("Could not lock ingested note %s to 0444: %s", note_path.name, exc)
 
         updated_note = self.get_note(note["id"])
         return {

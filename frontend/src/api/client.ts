@@ -10,6 +10,7 @@ import type {
   IngestNoteResult,
   ModelDownloadStatus,
   NoteSummaryResult,
+  NoteUpdatePayload,
   ProviderOverride,
   SavedNoteDetail,
   SavedNoteSummary,
@@ -426,6 +427,13 @@ export const apiClient = {
 
   getNote(noteId: string): Promise<SavedNoteDetail> {
     return requestJson<SavedNoteDetail>(`/notes/${encodeURIComponent(noteId)}`);
+  },
+
+  updateNote(noteId: string, payload: NoteUpdatePayload): Promise<SavedNoteDetail> {
+    return requestJson<SavedNoteDetail>(`/notes/${encodeURIComponent(noteId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
   },
 
   ingestNote(noteId: string): Promise<IngestNoteResult> {

@@ -1,5 +1,5 @@
 export type LiveAudioMode = 'gemini-live' | 'local-sensevoice' | 'local-whisper-tiny';
-export type LiveAudioProfile = 'studio' | 'teleprompter';
+export type LiveAudioProfile = 'studio' | 'teleprompter' | 'teleprompter-sliding';
 
 export interface LiveAudioChunkMeta {
   isSpeech: boolean;
@@ -48,6 +48,13 @@ const PROMPTER_WHISPER_MAX_SEGMENT_SAMPLES = 35200; // 2.2 s
 const PROMPTER_SENSEVOICE_PAUSE_FLUSH_MS = 350;
 const PROMPTER_SENSEVOICE_MIN_BURST_SAMPLES = 12800; // 0.8 s
 const PROMPTER_SENSEVOICE_MAX_SEGMENT_SAMPLES = 28800; // 1.8 s
+
+// Teleprompter low-latency overlapping sliding window (16 kHz mono PCM)
+const SLIDING_HOP_SAMPLES = 10400; // 650 ms hop
+const SLIDING_SENSEVOICE_WINDOW_SAMPLES = 22400; // 1400 ms window
+const SLIDING_WHISPER_WINDOW_SAMPLES = 28800; // 1800 ms window
+const SLIDING_PAUSE_FLUSH_MS = 250; // 250 ms silence flush
+const SLIDING_MIN_SPEECH_SAMPLES = 5600; // 350 ms speech minimum
 
 const LOCAL_MIN_FLUSH_SAMPLES = 3200; // 200 ms
 
@@ -185,12 +192,14 @@ export function createLiveAudioTap(
   let geminiSilenceMs = 0;
   let geminiPauseFlushed = false;
 
-  // Local Whisper Tiny state (strictly non-overlapping speech bursts with pre-roll)
+  // Local Whisper Tiny / SenseVoice state
   let preRoll: Float32Array = new Float32Array(0);
   let segmentParts: Float32Array[] = [];
   let segmentSamples = 0;
   let localInSpeech = false;
   let localSilenceMs = 0;
+  let slidingSinceLastEmitSamples = 0;
+  let slidingSpeechSamples = 0;
 
   const updateVad = (rms: number, frameMs: number): { isSpeech: boolean; threshold: number } => {
     if (calibrationFrames < 3) {
@@ -253,6 +262,43 @@ export function createLiveAudioTap(
     segmentSamples = 0;
     localInSpeech = false;
     localSilenceMs = 0;
+    slidingSinceLastEmitSamples = 0;
+    slidingSpeechSamples = 0;
+  };
+
+  const emitSlidingWindow = (keepOverlap: boolean) => {
+    const windowSamples =
+      currentMode === 'local-sensevoice'
+        ? SLIDING_SENSEVOICE_WINDOW_SAMPLES
+        : SLIDING_WHISPER_WINDOW_SAMPLES;
+    if (segmentSamples === 0) return;
+    const all = concatFloat32(segmentParts, segmentSamples);
+    const frameStart = Math.max(0, all.length - windowSamples);
+    const frame = all.slice(frameStart);
+    const rms = computeRms(frame);
+    const durationMs = Math.round((frame.length / TARGET_SAMPLE_RATE) * 1000);
+    slidingSinceLastEmitSamples = 0;
+    if (keepOverlap) {
+      const overlapSamples = Math.max(0, windowSamples - SLIDING_HOP_SAMPLES);
+      const keepStart = Math.max(0, all.length - overlapSamples);
+      const tail = all.slice(keepStart);
+      segmentParts = tail.length > 0 ? [tail] : [];
+      segmentSamples = tail.length;
+    } else {
+      segmentParts = [];
+      segmentSamples = 0;
+      preRoll = new Float32Array(0);
+      localInSpeech = false;
+      localSilenceMs = 0;
+      slidingSpeechSamples = 0;
+    }
+    opts.onChunk(encodeWav16kMono(frame), {
+      isSpeech: true,
+      rms,
+      threshold: currentThreshold,
+      durationMs,
+      mode: currentMode === 'gemini-live' ? 'local-whisper-tiny' : currentMode,
+    });
   };
 
   const flushLocalSegment = (minSamples: number) => {
@@ -365,6 +411,64 @@ export function createLiveAudioTap(
       return;
     }
 
+    // teleprompter-sliding mode: overlapping low-latency window (1400/1800ms window, 650ms hop)
+    if (opts.profile === 'teleprompter-sliding') {
+      const windowSamples =
+        currentMode === 'local-sensevoice'
+          ? SLIDING_SENSEVOICE_WINDOW_SAMPLES
+          : SLIDING_WHISPER_WINDOW_SAMPLES;
+      if (!localInSpeech) {
+        if (isSpeech) {
+          localInSpeech = true;
+          localSilenceMs = 0;
+          segmentParts = preRoll.length > 0 ? [new Float32Array(preRoll), chunk] : [chunk];
+          segmentSamples = (preRoll.length > 0 ? preRoll.length : 0) + chunk.length;
+          slidingSpeechSamples = chunk.length;
+          slidingSinceLastEmitSamples = chunk.length;
+          preRoll = new Float32Array(0);
+        } else {
+          pushPreRoll(chunk);
+        }
+        return;
+      }
+
+      segmentParts.push(chunk);
+      segmentSamples += chunk.length;
+      slidingSinceLastEmitSamples += chunk.length;
+      if (isSpeech) {
+        localSilenceMs = 0;
+        slidingSpeechSamples += chunk.length;
+      } else {
+        localSilenceMs += frameMs;
+      }
+
+      if (localSilenceMs >= SLIDING_PAUSE_FLUSH_MS) {
+        if (slidingSpeechSamples >= SLIDING_MIN_SPEECH_SAMPLES) {
+          emitSlidingWindow(false);
+        } else {
+          segmentParts = [];
+          segmentSamples = 0;
+          preRoll = new Float32Array(0);
+          localInSpeech = false;
+          localSilenceMs = 0;
+          slidingSpeechSamples = 0;
+          slidingSinceLastEmitSamples = 0;
+        }
+        return;
+      }
+
+      if (slidingSinceLastEmitSamples >= SLIDING_HOP_SAMPLES && segmentSamples >= SLIDING_MIN_SPEECH_SAMPLES) {
+        emitSlidingWindow(true);
+      } else if (segmentSamples > windowSamples * 2) {
+        // Hard safety trim so buffer never grows unbounded during prolonged speech
+        const all = concatFloat32(segmentParts, segmentSamples);
+        const tail = all.slice(all.length - windowSamples);
+        segmentParts = [tail];
+        segmentSamples = tail.length;
+      }
+      return;
+    }
+
     // local-sensevoice / local-whisper-tiny mode: non-overlapping speech bursts, skip pure silence
     const { pauseFlushMs, minBurstSamples, maxSegmentSamples } = getLocalTiming();
     if (!localInSpeech) {
@@ -420,7 +524,15 @@ export function createLiveAudioTap(
         geminiHadSpeech = false;
         geminiSilenceMs = 0;
       } else if (localInSpeech) {
-        flushLocalSegment(LOCAL_MIN_FLUSH_SAMPLES);
+        if (opts.profile === 'teleprompter-sliding') {
+          if (slidingSpeechSamples >= SLIDING_MIN_SPEECH_SAMPLES) {
+            emitSlidingWindow(false);
+          } else {
+            resetBuffers();
+          }
+        } else {
+          flushLocalSegment(LOCAL_MIN_FLUSH_SAMPLES);
+        }
       }
     },
     stop() {

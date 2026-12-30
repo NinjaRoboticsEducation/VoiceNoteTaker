@@ -12,6 +12,9 @@ import {
   Loader2,
   Lock,
   MonitorPlay,
+  Pencil,
+  Plus,
+  Save,
   Sparkles,
   X,
 } from 'lucide-react';
@@ -56,8 +59,19 @@ export const NoteDetailView: React.FC<NoteDetailViewProps> = ({
   const [viewMode, setViewMode] = useState<'formatted' | 'raw'>('formatted');
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const [linkedPages, setLinkedPages] = useState<string[]>([]);
+  const [isEditing, setIsEditing] = useState(false);
+  const [editTitle, setEditTitle] = useState('');
+  const [editTags, setEditTags] = useState<string[]>([]);
+  const [editTagInput, setEditTagInput] = useState('');
+  const [editContent, setEditContent] = useState('');
+  const [editTab, setEditTab] = useState<'write' | 'preview'>('write');
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+  const [savedToast, setSavedToast] = useState<string | null>(null);
+  const [discardAction, setDiscardAction] = useState<'cancel' | 'back' | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const summaryCopyTimerRef = useRef<number | null>(null);
+  const savedToastTimerRef = useRef<number | null>(null);
   const scriptRef = useRef<HTMLPreElement | null>(null);
 
   useEffect(() => {
@@ -65,12 +79,16 @@ export const NoteDetailView: React.FC<NoteDetailViewProps> = ({
     setSummaryError(null);
     setSummaryCollapsed(false);
     setSummaryCopyState('idle');
+    setIsEditing(false);
+    setEditError(null);
+    setDiscardAction(null);
   }, [note?.id]);
 
   useEffect(() => {
     return () => {
       if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
       if (summaryCopyTimerRef.current) window.clearTimeout(summaryCopyTimerRef.current);
+      if (savedToastTimerRef.current) window.clearTimeout(savedToastTimerRef.current);
     };
   }, []);
 
@@ -85,6 +103,110 @@ export const NoteDetailView: React.FC<NoteDetailViewProps> = ({
   }
 
   const isIngested = note.ingestion_status === 'ingested';
+  const isEditable = note.editable ?? !isIngested;
+
+  const hasUnsavedEdits =
+    isEditing &&
+    (editTitle.trim() !== note.title.trim() ||
+      editContent.trim() !== (note.final_transcript || '').trim() ||
+      JSON.stringify(editTags) !== JSON.stringify(note.tags));
+
+  const startEditing = () => {
+    if (!isEditable) return;
+    setEditTitle(note.title);
+    setEditTags([...note.tags]);
+    setEditTagInput('');
+    setEditContent(note.final_transcript || '');
+    setEditTab('write');
+    setEditError(null);
+    setSavedToast(null);
+    setIsEditing(true);
+  };
+
+  const requestCancelEdit = () => {
+    if (hasUnsavedEdits) {
+      setDiscardAction('cancel');
+      return;
+    }
+    setIsEditing(false);
+    setEditError(null);
+  };
+
+  const requestBack = () => {
+    if (hasUnsavedEdits) {
+      setDiscardAction('back');
+      return;
+    }
+    onBack();
+  };
+
+  const confirmDiscard = () => {
+    const action = discardAction;
+    setDiscardAction(null);
+    setIsEditing(false);
+    setEditError(null);
+    if (action === 'back') {
+      onBack();
+    }
+  };
+
+  const addEditTag = (raw: string) => {
+    const parts = raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length === 0) return;
+    setEditTags((prev) => {
+      const next = [...prev];
+      const seen = new Set(prev.map((x) => x.toLowerCase()));
+      for (const p of parts) {
+        if (next.length >= 25) break;
+        const clean = p.slice(0, 60);
+        if (!seen.has(clean.toLowerCase())) {
+          seen.add(clean.toLowerCase());
+          next.push(clean);
+        }
+      }
+      return next;
+    });
+    setEditTagInput('');
+  };
+
+  const removeEditTag = (tagToRemove: string) => {
+    setEditTags((prev) => prev.filter((item) => item !== tagToRemove));
+  };
+
+  const handleSaveEdit = async () => {
+    const trimmedTitle = editTitle.trim();
+    const trimmedContent = editContent.trim();
+    if (!trimmedTitle) {
+      setEditError(t('noteDetail.editTitleRequired'));
+      return;
+    }
+    if (!trimmedContent) {
+      setEditError(t('noteDetail.editContentRequired'));
+      return;
+    }
+    setIsSavingEdit(true);
+    setEditError(null);
+    try {
+      const updated = await apiClient.updateNote(note.id, {
+        title: trimmedTitle,
+        tags: editTags,
+        final_transcript: trimmedContent,
+        expected_sha256: note.content_sha256,
+      });
+      onNoteUpdated(updated);
+      setIsEditing(false);
+      if (savedToastTimerRef.current) window.clearTimeout(savedToastTimerRef.current);
+      setSavedToast(t('noteDetail.editSavedToast'));
+      savedToastTimerRef.current = window.setTimeout(() => setSavedToast(null), 4000);
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : t('noteDetail.editSaveFailed'));
+    } finally {
+      setIsSavingEdit(false);
+    }
+  };
 
   const handleIngest = async () => {
     setIsIngesting(true);
@@ -266,7 +388,7 @@ export const NoteDetailView: React.FC<NoteDetailViewProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <button
           type="button"
-          onClick={onBack}
+          onClick={requestBack}
           className="hairline-border inline-flex items-center gap-1.5 rounded-[4px] bg-[#ffffff] px-3 py-1.5 text-xs font-medium text-[#1a2332] hover:bg-[#f1faee]"
         >
           <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
@@ -274,10 +396,17 @@ export const NoteDetailView: React.FC<NoteDetailViewProps> = ({
         </button>
 
         <div className="flex flex-wrap items-center gap-2">
-          <span className="hairline-border inline-flex items-center gap-1 rounded-[4px] bg-[#ffffff] px-2.5 py-1 text-xs font-medium text-[#4a5b6c]">
-            <Lock className="h-3 w-3" aria-hidden="true" />
-            <span>{t('status.readOnlyLocked')}</span>
-          </span>
+          {isIngested ? (
+            <span className="hairline-border inline-flex items-center gap-1 rounded-[4px] bg-[#ffffff] px-2.5 py-1 text-xs font-medium text-[#4a5b6c]">
+              <Lock className="h-3 w-3" aria-hidden="true" />
+              <span>{t('status.readOnlyIngested')}</span>
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1 rounded-[4px] border border-[#2d8b8b]/30 bg-[#a8dadc]/25 px-2.5 py-1 text-xs font-medium text-[#237171]">
+              <Pencil className="h-3 w-3" aria-hidden="true" />
+              <span>{t('status.editableNotIngested')}</span>
+            </span>
+          )}
 
           {isIngested ? (
             <span className="inline-flex items-center gap-1 rounded-[4px] bg-[#a8dadc]/35 px-2.5 py-1 text-xs font-medium text-[#1a2332]">
@@ -293,6 +422,17 @@ export const NoteDetailView: React.FC<NoteDetailViewProps> = ({
         </div>
       </div>
 
+      {savedToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="note-edit-saved-toast"
+          className="rounded-[8px] border border-[#2d8b8b]/30 bg-[#a8dadc]/25 px-4 py-2.5 text-xs font-medium text-[#1a2332]"
+        >
+          {savedToast}
+        </div>
+      )}
+
       {/* Title & Primary Actions */}
       <section className="hairline-border rounded-[8px] bg-[#ffffff] p-5 sm:p-6">
         <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-start">
@@ -304,11 +444,34 @@ export const NoteDetailView: React.FC<NoteDetailViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {isEditable && !isEditing && (
+              <button
+                type="button"
+                data-testid="edit-note-btn"
+                onClick={startEditing}
+                className="hairline-border inline-flex items-center gap-1.5 rounded-[4px] bg-[#ffffff] px-4 py-2 text-xs font-medium text-[#1a2332] hover:bg-[#f1faee]"
+              >
+                <Pencil className="h-3.5 w-3.5 text-[#2d8b8b]" aria-hidden="true" />
+                <span>{t('noteDetail.editNoteBtn')}</span>
+              </button>
+            )}
+            {isIngested && (
+              <button
+                type="button"
+                disabled
+                title={t('noteDetail.editLockedTooltip')}
+                className="hairline-border inline-flex cursor-not-allowed items-center gap-1.5 rounded-[4px] bg-[#f1faee] px-3 py-2 text-xs font-medium text-[#4a5b6c]/60"
+              >
+                <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{t('noteDetail.editNoteBtn')}</span>
+              </button>
+            )}
+
             <button
               type="button"
               data-testid="generate-summary-btn"
               onClick={handleGenerateSummary}
-              disabled={isSummarizing}
+              disabled={isSummarizing || isEditing}
               className="hairline-border inline-flex items-center gap-1.5 rounded-[4px] bg-[#f1faee] px-4 py-2 text-xs font-medium text-[#1a2332] hover:bg-[#a8dadc]/35 disabled:opacity-50"
             >
               {isSummarizing ? (
@@ -623,8 +786,183 @@ export const NoteDetailView: React.FC<NoteDetailViewProps> = ({
         </section>
       )}
 
-      {/* Read-Only Locked Transcript Viewer */}
-      <section className="hairline-border rounded-[8px] bg-[#ffffff] p-5 sm:p-6">
+      {/* Transcript Viewer / Inline Editor for Un-Ingested Notes */}
+      {isEditing ? (
+        <section
+          data-testid="note-edit-workspace"
+          className="hairline-border rounded-[8px] bg-[#ffffff] p-5 sm:p-6"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1a2332]/10 pb-3">
+            <h2 className="font-heading text-base font-semibold text-[#1a2332]">
+              {t('noteDetail.editHeading')}
+            </h2>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={requestCancelEdit}
+                disabled={isSavingEdit}
+                className="hairline-border inline-flex items-center gap-1.5 rounded-[4px] bg-[#ffffff] px-3 py-1.5 text-xs font-medium text-[#1a2332] hover:bg-[#f1faee]"
+              >
+                <span>{t('noteDetail.cancelEditBtn')}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="save-note-edit-btn"
+                onClick={handleSaveEdit}
+                disabled={isSavingEdit}
+                className="inline-flex items-center gap-1.5 rounded-[4px] bg-[#2d8b8b] px-4 py-1.5 text-xs font-medium text-white hover:bg-[#237171] disabled:opacity-50"
+              >
+                {isSavingEdit ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>
+                  {isSavingEdit ? t('noteDetail.savingEditBtn') : t('noteDetail.saveChangesBtn')}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          {editError && (
+            <p
+              role="alert"
+              data-testid="note-edit-error"
+              className="mt-3 rounded-[4px] border border-[#c93b3b]/30 bg-[#c93b3b]/10 px-3 py-2 text-xs font-medium text-[#c93b3b]"
+            >
+              {editError}
+            </p>
+          )}
+
+          <div className="mt-4 space-y-4">
+            <div>
+              <label
+                htmlFor="note-edit-title"
+                className="block text-xs font-semibold text-[#1a2332]"
+              >
+                {t('noteDetail.editTitleLabel')}
+              </label>
+              <input
+                id="note-edit-title"
+                type="text"
+                maxLength={200}
+                value={editTitle}
+                onChange={(e) => setEditTitle(e.target.value)}
+                className="hairline-border mt-1 w-full rounded-[4px] bg-[#ffffff] px-3 py-2 text-sm text-[#1a2332]"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="note-edit-tag-input"
+                className="block text-xs font-semibold text-[#1a2332]"
+              >
+                {t('noteDetail.fieldTags')}
+              </label>
+              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                {editTags.map((tag) => (
+                  <span
+                    key={tag}
+                    className="inline-flex items-center gap-1 rounded-[4px] bg-[#a8dadc]/35 px-2.5 py-0.5 text-xs font-medium text-[#1a2332]"
+                  >
+                    <span>{tag}</span>
+                    <button
+                      type="button"
+                      onClick={() => removeEditTag(tag)}
+                      aria-label={t('noteDetail.removeTagAria', { tag })}
+                      className="inline-flex h-4 w-4 items-center justify-center rounded-full text-[#1a2332]/70 hover:bg-[#1a2332]/10 hover:text-[#1a2332]"
+                    >
+                      <X className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+              <div className="mt-2 flex gap-2">
+                <input
+                  id="note-edit-tag-input"
+                  type="text"
+                  maxLength={60}
+                  value={editTagInput}
+                  onChange={(e) => setEditTagInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                    if (e.key === 'Enter' || e.key === ',') {
+                      e.preventDefault();
+                      addEditTag(editTagInput);
+                    }
+                  }}
+                  placeholder={t('noteDetail.addTagPlaceholder')}
+                  className="hairline-border flex-1 rounded-[4px] bg-[#ffffff] px-3 py-1.5 text-xs text-[#1a2332]"
+                />
+                <button
+                  type="button"
+                  onClick={() => addEditTag(editTagInput)}
+                  className="hairline-border inline-flex items-center gap-1 rounded-[4px] bg-[#f1faee] px-3 py-1.5 text-xs font-medium text-[#1a2332] hover:bg-[#a8dadc]/30"
+                >
+                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{t('noteDetail.addTagBtn')}</span>
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="note-edit-content"
+                  className="block text-xs font-semibold text-[#1a2332]"
+                >
+                  {t('noteDetail.editContentLabel')}
+                </label>
+                <div
+                  role="group"
+                  aria-label={t('noteDetail.editTabLabel')}
+                  className="hairline-border inline-flex rounded-[4px] bg-[#f1faee] p-0.5"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={editTab === 'write'}
+                    onClick={() => setEditTab('write')}
+                    className={`rounded-[3px] px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                      editTab === 'write'
+                        ? 'bg-[#2d8b8b] text-white'
+                        : 'text-[#4a5b6c] hover:text-[#1a2332]'
+                    }`}
+                  >
+                    {t('noteDetail.writeTab')}
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={editTab === 'preview'}
+                    onClick={() => setEditTab('preview')}
+                    className={`rounded-[3px] px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                      editTab === 'preview'
+                        ? 'bg-[#2d8b8b] text-white'
+                        : 'text-[#4a5b6c] hover:text-[#1a2332]'
+                    }`}
+                  >
+                    {t('noteDetail.previewTab')}
+                  </button>
+                </div>
+              </div>
+
+              {editTab === 'write' ? (
+                <textarea
+                  id="note-edit-content"
+                  rows={14}
+                  value={editContent}
+                  onChange={(e) => setEditContent(e.target.value)}
+                  className="hairline-border mt-2 w-full rounded-[4px] bg-[#ffffff] p-3 font-mono text-[13px] leading-[1.7] text-[#1a2332]"
+                />
+              ) : (
+                <div className="hairline-border mt-2 min-h-[240px] rounded-[4px] bg-[#f1faee] p-4">
+                  <MarkdownReader content={editContent} />
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+      ) : (
+        <section className="hairline-border rounded-[8px] bg-[#ffffff] p-5 sm:p-6">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1a2332]/10 pb-3">
           <h2 className="font-heading text-base font-semibold text-[#1a2332]">
             {t('noteDetail.scriptHeading')}
@@ -727,6 +1065,46 @@ export const NoteDetailView: React.FC<NoteDetailViewProps> = ({
           </div>
         )}
       </section>
+      )}
+
+      {/* Custom Ocean Depths Unsaved-Changes Confirmation Modal */}
+      {discardAction && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="unsaved-changes-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1a2332]/55 p-4"
+        >
+          <div className="modal-shadow w-full max-w-md rounded-[8px] border border-[#1a2332]/15 bg-[#ffffff] p-5">
+            <h2
+              id="unsaved-changes-title"
+              className="font-heading text-base font-semibold text-[#1a2332]"
+            >
+              {t('noteDetail.unsavedChangesTitle')}
+            </h2>
+            <p className="mt-2 text-xs text-[#4a5b6c]">
+              {t('noteDetail.unsavedChangesBody')}
+            </p>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDiscardAction(null)}
+                className="hairline-border rounded-[4px] bg-[#ffffff] px-3 py-1.5 text-xs font-medium text-[#1a2332] hover:bg-[#f1faee]"
+              >
+                {t('noteDetail.keepEditingBtn')}
+              </button>
+              <button
+                type="button"
+                data-testid="confirm-discard-edit-btn"
+                onClick={confirmDiscard}
+                className="rounded-[4px] bg-[#c93b3b] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#a92f2f]"
+              >
+                {t('noteDetail.discardChangesBtn')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

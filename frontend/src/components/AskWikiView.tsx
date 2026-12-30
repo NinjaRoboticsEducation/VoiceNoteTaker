@@ -11,7 +11,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import { apiClient } from '@/api/client';
+import { apiClient, SseStreamError } from '@/api/client';
 import { MarkdownReader } from '@/components/MarkdownReader';
 import { useI18n } from '@/i18n';
 import type {
@@ -81,13 +81,15 @@ export const AskWikiView: React.FC<AskWikiViewProps> = ({
       trimmed,
     );
 
+    let receivedStreamEvent = false;
+    let gotDoneResult = false;
+    let acc = '';
     try {
-      let acc = '';
-      let gotDoneResult = false;
       await apiClient.askWikiStream(
         { prompt: trimmed, mode: isRemix ? 'remix' : 'qa' },
         {
           onProgress: (payload) => {
+            receivedStreamEvent = true;
             if (typeof payload.pct === 'number') {
               setProgressPct(Math.min(100, Math.max(0, payload.pct)));
             }
@@ -99,13 +101,16 @@ export const AskWikiView: React.FC<AskWikiViewProps> = ({
             }
           },
           onNotice: (payload) => {
+            receivedStreamEvent = true;
             setNoticeMsg(payload.message || t('studio.fallbackNoticeDefault'));
           },
           onToken: (tok) => {
+            receivedStreamEvent = true;
             acc += tok;
             setStreamingText(acc);
           },
           onDone: (payload) => {
+            receivedStreamEvent = true;
             const parsed = payload as unknown as AskWikiResult;
             if (parsed && typeof parsed.answer === 'string') {
               gotDoneResult = true;
@@ -113,7 +118,10 @@ export const AskWikiView: React.FC<AskWikiViewProps> = ({
               setResult(parsed);
             }
           },
-          onError: (msg) => setErrorMsg(msg),
+          onError: (msg) => {
+            receivedStreamEvent = true;
+            setErrorMsg(msg);
+          },
         },
       );
       if (!gotDoneResult && acc) {
@@ -124,15 +132,22 @@ export const AskWikiView: React.FC<AskWikiViewProps> = ({
         });
         setResult(res);
       }
-    } catch {
-      try {
-        const res = await apiClient.askWiki({
-          prompt: trimmed,
-          mode: isRemix ? 'remix' : 'qa',
-        });
-        setResult(res);
-      } catch (err) {
+    } catch (err) {
+      if (err instanceof SseStreamError || receivedStreamEvent) {
         setErrorMsg(err instanceof Error ? err.message : 'Ask Wiki request failed');
+      } else {
+        // Only fall back to non-streaming POST on genuine pre-stream transport failures
+        try {
+          const res = await apiClient.askWiki({
+            prompt: trimmed,
+            mode: isRemix ? 'remix' : 'qa',
+          });
+          setResult(res);
+        } catch (fallbackErr) {
+          setErrorMsg(
+            fallbackErr instanceof Error ? fallbackErr.message : 'Ask Wiki request failed',
+          );
+        }
       }
     } finally {
       setIsAsking(false);

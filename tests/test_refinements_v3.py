@@ -348,7 +348,7 @@ def test_note_summary_sidecar_0444_persistence_fallback_and_cleanup(
     note_id = saved["note"]["id"]
     raw_note_path = wiki.raw_notes_dir / f"{note_id}.md"
     original_bytes = raw_note_path.read_bytes()
-    assert stat.S_IMODE(raw_note_path.stat().st_mode) == 0o444
+    assert stat.S_IMODE(raw_note_path.stat().st_mode) == 0o644
 
     router = HybridModelRouter()
 
@@ -396,9 +396,9 @@ def test_note_summary_sidecar_0444_persistence_fallback_and_cleanup(
             "Use a soft key light at 45 degrees and keep gain at -12 dB."
         )
 
-        # Verify raw note remained untouched and 0444 locked
+        # Verify raw note remained untouched (0644 writable while un-ingested)
         assert raw_note_path.read_bytes() == original_bytes
-        assert stat.S_IMODE(raw_note_path.stat().st_mode) == 0o444
+        assert stat.S_IMODE(raw_note_path.stat().st_mode) == 0o644
 
         # Verify persistence in list_notes and get_note
         listing = client.get("/api/notes").json()
@@ -510,9 +510,15 @@ def test_mcp_stdio_handshake_tools_resources_and_path_jail(isolated_v3: Path) ->
 
     assert responses[1]["result"]["protocolVersion"] == "2025-11-25"
     tools = responses[2]["result"]["tools"]
-    assert len(tools) == 6
-    assert all(t["annotations"]["readOnlyHint"] is True for t in tools)
-    assert all(t["annotations"]["destructiveHint"] is False for t in tools)
+    assert len(tools) == 7
+    tools_by_name = {t["name"]: t for t in tools}
+    for name, tool in tools_by_name.items():
+        if name == "voicenotetaker_edit_raw_note":
+            assert tool["annotations"]["readOnlyHint"] is False
+            assert tool["annotations"]["destructiveHint"] is False
+        else:
+            assert tool["annotations"]["readOnlyHint"] is True
+            assert tool["annotations"]["destructiveHint"] is False
 
     assert responses[3]["result"]["structuredContent"]["total_notes"] == 1
     assert responses[3]["result"]["structuredContent"]["summarized_count"] == 1

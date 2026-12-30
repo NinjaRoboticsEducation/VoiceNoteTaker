@@ -7,6 +7,7 @@ LOGS_DIR="$PROJECT_ROOT/logs"
 APP_PORT="${VOICENOTE_PORT:-8810}"
 CLOUD_ONLY=0
 LLAMA_WAIT_SECONDS="${VOICENOTE_LLAMA_WAIT_SECONDS:-240}"
+APP_WAIT_SECONDS="${VOICENOTE_APP_WAIT_SECONDS:-180}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -95,11 +96,12 @@ terminate_with_escalation() {
   fi
   kill -TERM "$pid" 2>/dev/null || true
   local i
-  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-    kill -0 "$pid" 2>/dev/null || return 0
-    sleep 0.15
+  for i in $(seq 1 25); do
+    kill -0 "$pid" 2>/dev/null || { wait "$pid" 2>/dev/null || true; return 0; }
+    sleep 0.2
   done
   kill -KILL "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
 }
 
 cleanup() {
@@ -226,10 +228,12 @@ fi
 
 LLAMA_PORT=8080
 LLAMA_SHARED=false
+LLAMA_SHOULD_LAUNCH=false
 LLAMA_LAUNCHED=false
 LLAMA_PID=""
 WHISPER_PORT=18081
 WHISPER_SHARED=false
+WHISPER_SHOULD_LAUNCH=false
 WHISPER_LAUNCHED=false
 WHISPER_PID=""
 
@@ -274,13 +278,12 @@ if [[ "$CLOUD_ONLY" -eq 0 ]]; then
     fi
     export LLAMA_SERVER_URL="http://127.0.0.1:${LLAMA_PORT}/v1"
     if ! port_listening "$LLAMA_PORT" && has_local_qwen_gguf; then
-      launch_llama "$LLAMA_PORT"
-      LLAMA_LAUNCHED=true
-      LLAMA_PID="$(head -n 1 "$PIDS_DIR/llama.pid" 2>/dev/null || true)"
+      # Defer spawning llama-server until after Uvicorn binds /api/health/live
+      LLAMA_SHOULD_LAUNCH=true
     fi
   fi
 
-  # 2. Whisper coexistence: reuse :8081 read-only if running, else launch safe :18081
+  # 2. Whisper coexistence: reuse :8081 read-only if running, else launch safe :18081 after Uvicorn
   if port_listening 8081 && [[ "$(check_whisper 8081)" == "ready" ]]; then
     WHISPER_PORT=8081
     WHISPER_SHARED=true
@@ -289,13 +292,7 @@ if [[ "$CLOUD_ONLY" -eq 0 ]]; then
   else
     export WHISPER_SERVER_URL="http://127.0.0.1:18081"
     if ! port_listening 18081 && [[ -f "${VOICENOTE_MODELS_DIR:-$PROJECT_ROOT/models}/ggml-large-v3-turbo.bin" ]]; then
-      "$PROJECT_ROOT/scripts/start_whisper.sh" --port 18081 > "$LOGS_DIR/whisper.log" 2>&1 &
-      wpid=$!
-      echo "$wpid" > "$PIDS_DIR/whisper.pid"
-      owned_pids+=("$wpid")
-      owned_pidfiles+=("$PIDS_DIR/whisper.pid")
-      WHISPER_LAUNCHED=true
-      WHISPER_PID="$wpid"
+      WHISPER_SHOULD_LAUNCH=true
     fi
   fi
 fi
@@ -308,33 +305,57 @@ echo "$apid" > "$PIDS_DIR/app.pid"
 owned_pids+=("$apid")
 owned_pidfiles+=("$PIDS_DIR/app.pid")
 
-echo "Waiting for VoiceNoteTaker at http://127.0.0.1:${APP_PORT}/api/health ..."
+echo "Waiting for VoiceNoteTaker at http://127.0.0.1:${APP_PORT}/api/health/live (up to ${APP_WAIT_SECONDS}s) ..."
 app_ready=false
 has_curl=false
 command -v curl >/dev/null 2>&1 && has_curl=true
-for _ in $(seq 1 120); do
+max_polls=$(( APP_WAIT_SECONDS * 2 ))
+for i in $(seq 1 "$max_polls"); do
   if ! kill -0 "$apid" 2>/dev/null; then
     echo "❌ VoiceNoteTaker server stopped unexpectedly. See $LOGS_DIR/app.log" >&2
     tail -n 20 "$LOGS_DIR/app.log" >&2 || true
     exit 1
   fi
   if [[ "$has_curl" = true ]]; then
-    health_body="$(curl -fsS --max-time 1 "http://127.0.0.1:${APP_PORT}/api/health" 2>/dev/null || true)"
+    health_body="$(curl -fsS --max-time 3 "http://127.0.0.1:${APP_PORT}/api/health/live" 2>/dev/null || true)"
     if [[ "$health_body" == *'"ready":true'* || "$health_body" == *'"ready": true'* ]]; then
       app_ready=true
       break
     fi
-  elif "$PROJECT_ROOT/.venv/bin/python" -c "import httpx,sys; r=httpx.get('http://127.0.0.1:${APP_PORT}/api/health',timeout=1.5); sys.exit(0 if r.status_code==200 and r.json().get('ready') else 1)" 2>/dev/null; then
+  elif "$PROJECT_ROOT/.venv/bin/python" -c "import httpx,sys; r=httpx.get('http://127.0.0.1:${APP_PORT}/api/health/live',timeout=3.0); sys.exit(0 if r.status_code==200 and r.json().get('ready') else 1)" 2>/dev/null; then
     app_ready=true
     break
+  fi
+  if (( i % 30 == 0 )); then
+    elapsed=$(( i / 2 ))
+    echo "⏳ Still starting VoiceNoteTaker API (${elapsed}s / ${APP_WAIT_SECONDS}s)..."
   fi
   sleep 0.5
 done
 
 if [[ "$app_ready" = false ]]; then
-  echo "❌ VoiceNoteTaker API failed to become ready in time. See $LOGS_DIR/app.log" >&2
+  echo "❌ VoiceNoteTaker API failed to become ready in time (${APP_WAIT_SECONDS}s). See $LOGS_DIR/app.log" >&2
   tail -n 20 "$LOGS_DIR/app.log" >&2 || true
   exit 1
+fi
+
+# Launch heavy local model servers AFTER Uvicorn is ready so USB/disk I/O doesn't starve startup
+if [[ "$LLAMA_SHOULD_LAUNCH" = true ]]; then
+  launch_llama "$LLAMA_PORT"
+  LLAMA_LAUNCHED=true
+  LLAMA_PID="$(head -n 1 "$PIDS_DIR/llama.pid" 2>/dev/null || true)"
+fi
+if [[ "$WHISPER_SHOULD_LAUNCH" = true ]]; then
+  if [[ "$LLAMA_LAUNCHED" = true ]]; then
+    sleep 1
+  fi
+  "$PROJECT_ROOT/scripts/start_whisper.sh" --port 18081 > "$LOGS_DIR/whisper.log" 2>&1 &
+  wpid=$!
+  echo "$wpid" > "$PIDS_DIR/whisper.pid"
+  owned_pids+=("$wpid")
+  owned_pidfiles+=("$PIDS_DIR/whisper.pid")
+  WHISPER_LAUNCHED=true
+  WHISPER_PID="$wpid"
 fi
 
 # Verify spawned child processes didn't exit early and report accurate status
