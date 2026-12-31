@@ -175,3 +175,196 @@ async def test_multi_clip_pause_resume_and_reload_recovery(
     saved_file = data_dir / "notes_wiki" / "raw" / "notes" / f"{note['id']}.md"
     assert saved_file.is_file()
     assert stat.S_IMODE(saved_file.stat().st_mode) == 0o644
+
+
+def test_spoken_first_templates_and_style_rules_and_hygiene(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from voicenotetaker.agents.polishing_workflow import (
+        SPOKEN_SCRIPT_STYLE_RULES,
+        _clean_spoken_script_formatting,
+        _template_speaking_style_text,
+    )
+    from voicenotetaker.templates_store import BUILTIN_TEMPLATES, list_templates
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    monkeypatch.setenv("VOICENOTE_DATA_DIR", str(data_dir))
+
+    # All built-in templates have speaking_style and exact legacy IDs
+    expected_ids = {
+        "default_hook_middle_end",
+        "youtube_tutorial",
+        "reporting_asset_overview",
+        "short_form_60s",
+        "storytelling",
+        "custom",
+    }
+    assert {t["id"] for t in BUILTIN_TEMPLATES} == expected_ids
+    for tpl in list_templates():
+        assert str(tpl.get("speaking_style") or "").strip()
+
+    # Legacy override & custom template missing speaking_style degrade gracefully
+    (data_dir / "templates.json").write_text(
+        json.dumps(
+            {
+                "builtin_overrides": {
+                    "youtube_tutorial": {
+                        "name": "Legacy YT Override",
+                        "description": "Old override without speaking_style",
+                        "sections": ["Intro", "Demo", "Outro"],
+                    }
+                },
+                "custom_templates": [
+                    {
+                        "id": "custom-legacy-1",
+                        "name": "Legacy Custom",
+                        "description": "No speaking_style field",
+                        "sections": ["Opening", "Body"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    merged = {t["id"]: t for t in list_templates()}
+    assert merged["youtube_tutorial"]["speaking_style"]
+    assert merged["custom-legacy-1"]["speaking_style"] == ""
+    assert _template_speaking_style_text("custom-legacy-1")
+
+    # Style rules include all 4 languages and explicit anti-note-formatting rewrite examples
+    for marker in (
+        "English (en)",
+        "Japanese (ja)",
+        "Traditional Chinese (zh-Hant)",
+        "Simplified Chinese (zh-Hans)",
+        "VoiceNoteTaker – An AI note-taking tool",
+        "VoiceNoteTaker, which is an AI note-taking tool",
+        "- **Fast Setup:**",
+        "fast/accurate",
+        "[Cue: ...]",
+        "> Hint: ...",
+    ):
+        assert marker in SPOKEN_SCRIPT_STYLE_RULES
+
+    # Deterministic gentle cleanup preserves headings, cues, bold-only titles, and facts
+    raw_llm_script = (
+        "## Opening Hook\n"
+        "[Cue: Pause and smile]\n"
+        "(Lower shoulders)\n"
+        "【ここでスライド切替】\n"
+        "> Hint: Speak slowly for the first sentence.\n"
+        "**Main Story**\n"
+        "- Welcome to our **local-first** note app with __99.5%__ uptime.\n"
+        "* It runs **offline** in 3 seconds.\n"
+        "---\n"
+        "Slide: Architecture Overview\n"
+        "提示：停頓兩秒\n"
+    )
+    cleaned = _clean_spoken_script_formatting(raw_llm_script)
+    assert "## Opening Hook" in cleaned
+    assert "[Cue: Pause and smile]" in cleaned
+    assert "(Lower shoulders)" in cleaned
+    assert "【ここでスライド切替】" in cleaned
+    assert "> Hint: Speak slowly for the first sentence." in cleaned
+    assert "**Main Story**" in cleaned
+    assert "Slide: Architecture Overview" in cleaned
+    assert "提示：停頓兩秒" in cleaned
+    assert "---" in cleaned
+    assert "Welcome to our local-first note app with 99.5% uptime." in cleaned
+    assert "It runs offline in 3 seconds." in cleaned
+    assert "- Welcome" not in cleaned
+    assert "* It runs" not in cleaned
+
+
+@pytest.mark.asyncio
+async def test_stage2_prompts_receive_spoken_rules_and_clean_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured_requests: list[tuple[str, str]] = []
+
+    class RecordingStructureLlm(BaseLlm):
+        model: str = "recording-llm"
+
+        async def generate_content_async(
+            self, llm_request: LlmRequest, stream: bool = False
+        ) -> AsyncGenerator[LlmResponse, None]:
+            sys_inst = str(getattr(llm_request.config, "system_instruction", "") or "")
+            user_text = "".join(
+                p.text for c in (llm_request.contents or []) for p in (c.parts or []) if p.text
+            )
+            captured_requests.append((sys_inst, user_text))
+            yield LlmResponse(
+                content=types.Content(
+                    role="model",
+                    parts=[
+                        types.Part(
+                            text=(
+                                "## Opening Hook\n"
+                                "[Cue: Smile]\n"
+                                "- Today we test **VoiceNoteTaker** locally in 5 minutes.\n"
+                            )
+                        )
+                    ],
+                )
+            )
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    monkeypatch.setenv("VOICENOTE_DATA_DIR", str(data_dir))
+    router = HybridModelRouter()
+    wiki_svc = PersonalWikiService(wiki_dir=data_dir / "notes_wiki")
+    wiki_svc.ensure_initialized()
+
+    async def fake_transcribe(audio_path: Path, language: str, router: Any, prompt_hint: str = "") -> str:
+        return "Hello world draft text for testing spoken style prompts."
+
+    monkeypatch.setattr("voicenotetaker.agents.polishing_workflow.transcribe_audio_file", fake_transcribe)
+
+    polishing = PolishingWorkflowService(
+        router,
+        wiki_svc,
+        db_path=data_dir / "sessions.db",
+        cleanup_model=FakeAdkLlm(canned_prefix=""),
+        structure_model=RecordingStructureLlm(),
+    )
+    draft = await polishing.create_draft(speaking_language="en", title="Spoken Test")
+    draft_id = draft["draft_id"]
+    clip = save_uploaded_clip(draft_id, _make_wav_bytes(0.2), "t.wav")
+    await polishing.add_clip(draft_id, clip)
+    await polishing.refine(draft_id)
+
+    # Single-pass structuring
+    res_short = await polishing.structure(
+        draft_id,
+        cleaned_draft="Short draft for single-pass spoken presentation script.",
+        template_id="youtube_tutorial",
+    )
+    assert "## Opening Hook" in res_short["stage2_structured_script"]
+    assert "[Cue: Smile]" in res_short["stage2_structured_script"]
+    assert "Today we test VoiceNoteTaker locally in 5 minutes." in res_short["stage2_structured_script"]
+    assert "**VoiceNoteTaker**" not in res_short["stage2_structured_script"]
+    assert "- Today we test" not in res_short["stage2_structured_script"]
+    assert captured_requests
+    sys_inst, user_text = captured_requests[0]
+    assert "SPOKEN PRESENTATION STYLE RULES" in sys_inst
+    assert "SPOKEN PRESENTATION STYLE RULES" in user_text
+    assert "Delivery Style:" in user_text
+    assert "Friendly creator teaching" in user_text
+
+    # Long draft -> Map-Reduce path: verify reduce prompt also gets SPOKEN rules & delivery style
+    captured_requests.clear()
+    long_draft = " ".join(["This is a detailed spoken sentence about local AI workflows."] * 90)
+    await polishing.structure(
+        draft_id,
+        cleaned_draft=long_draft,
+        template_id="reporting_asset_overview",
+    )
+    assert len(captured_requests) >= 2
+    reduce_sys, reduce_user = captured_requests[-1]
+    assert "SPOKEN PRESENTATION STYLE RULES" in reduce_sys
+    assert "SPOKEN PRESENTATION STYLE RULES" in reduce_user
+    assert "plain-English spoken briefing" in reduce_user
+    assert "Convert ALL bulleted or fragmented notes" in reduce_user

@@ -15,62 +15,68 @@ BUILTIN_TEMPLATES: list[dict[str, Any]] = [
     {
         "id": "default_hook_middle_end",
         "name": "Default (Hook -> Middle -> Ending)",
-        "description": "Balanced presentation script: Opening (Hook), Middle (Detailed Explanation), Ending (Summary).",
+        "description": "Balanced spoken presentation script with a warm opening hook, clear main points, and a memorable closing takeaway.",
         "sections": [
-            "Opening (Hook)",
-            "Middle (Detailed Explanation of Topics)",
-            "Ending (Summary)",
+            "Opening Hook",
+            "Main Story & Key Points",
+            "Closing Takeaway",
         ],
+        "speaking_style": "Warm, clear, direct-to-audience talk with smooth spoken transitions between ideas.",
     },
     {
         "id": "youtube_tutorial",
         "name": "YouTube Tutorial",
-        "description": "Step-by-step educational creator video with setup, walkthrough, pitfalls, and CTA.",
+        "description": "Friendly spoken walkthrough guiding viewers from setup through practical tips and a clear next step.",
         "sections": [
-            "Hook & Problem",
-            "Prerequisites & Setup",
-            "Step-by-Step Walkthrough",
-            "Pro Tips & Common Pitfalls",
-            "Recap & Call to Action",
+            "Opening Hook & Why It Matters",
+            "Quick Setup Overview",
+            "Walkthrough",
+            "Practical Tips & Pitfalls to Avoid",
+            "Wrap-Up & Next Step",
         ],
+        "speaking_style": "Friendly creator teaching a viewer step-by-step in conversational sentences ('First, let's...', 'Watch out for...').",
     },
     {
         "id": "reporting_asset_overview",
         "name": "Reporting / Asset Overview",
-        "description": "Clear briefing format for updates, portfolio reviews, or gear/project overviews.",
+        "description": "Plain-English spoken briefing that narrates results, numbers, and next steps naturally instead of reading slide bullets.",
         "sections": [
-            "Executive Summary",
-            "Key Highlights & Metrics",
-            "Detailed Breakdown",
-            "Risks & Next Steps",
+            "Bottom Line Up Front",
+            "Key Wins & Numbers",
+            "Closer Look at the Details",
+            "What Comes Next",
         ],
+        "speaking_style": "Confident, plain-English spoken briefing — narrating numbers and takeaways naturally instead of reading slide bullets.",
     },
     {
         "id": "short_form_60s",
         "name": "Short-Form Video (60s)",
-        "description": "Tight vertical script for YouTube Shorts, Reels, or TikTok under 60 seconds.",
+        "description": "Tight, punchy spoken script built to deliver smoothly in under 60 seconds.",
         "sections": [
-            "0-5s Pattern Interrupt Hook",
-            "5-45s Core Value Beat",
-            "45-60s Punchline & CTA",
+            "Opening Hook",
+            "Core Insight",
+            "Punchline & Call to Action",
         ],
+        "speaking_style": "Tight, punchy, high-energy spoken sentences built to be delivered smoothly in under 60 seconds.",
     },
     {
         "id": "storytelling",
         "name": "Storytelling",
-        "description": "Narrative arc built around tension, turning point, and memorable lesson.",
+        "description": "Natural spoken story arc with vivid pacing, a clear turning point, and an authentic reflection.",
         "sections": [
-            "Setting & Stakes",
-            "Inciting Challenge",
-            "Turning Point",
-            "Resolution & Takeaway",
+            "Setting the Scene",
+            "The Challenge",
+            "The Turning Point",
+            "What I Learned",
         ],
+        "speaking_style": "Natural narrative cadence with clear pacing, vivid spoken imagery, and an authentic closing reflection.",
     },
     {
         "id": "custom",
         "name": "Custom Outline",
-        "description": "Provide your own section headings or outline structure.",
+        "description": "Provide your own presentation sections or outline structure.",
         "sections": [],
+        "speaking_style": "Natural, conversational spoken presentation script written to be read aloud smoothly to an audience.",
     },
 ]
 
@@ -123,6 +129,7 @@ def _save_store(store: dict[str, Any]) -> None:
 
 
 def _format_builtin(base: dict[str, Any], override: dict[str, Any] | None) -> dict[str, Any]:
+    base_style = str(base.get("speaking_style") or "").strip()
     if isinstance(override, dict):
         return {
             "id": str(base["id"]),
@@ -131,6 +138,7 @@ def _format_builtin(base: dict[str, Any], override: dict[str, Any] | None) -> di
                 override["description"] if "description" in override and override["description"] is not None else base["description"]
             ).strip(),
             "sections": _clean_sections(override.get("sections")) if "sections" in override else list(base["sections"]),
+            "speaking_style": str(override.get("speaking_style") or base_style).strip(),
             "is_builtin": True,
             "is_customized": True,
         }
@@ -139,6 +147,7 @@ def _format_builtin(base: dict[str, Any], override: dict[str, Any] | None) -> di
         "name": str(base["name"]),
         "description": str(base["description"]),
         "sections": list(base["sections"]),
+        "speaking_style": base_style,
         "is_builtin": True,
         "is_customized": False,
     }
@@ -150,6 +159,7 @@ def _format_custom(entry: dict[str, Any]) -> dict[str, Any]:
         "name": str(entry.get("name") or "Custom Template").strip(),
         "description": str(entry.get("description") or "").strip(),
         "sections": _clean_sections(entry.get("sections")),
+        "speaking_style": str(entry.get("speaking_style") or "").strip(),
         "is_builtin": False,
         "is_customized": False,
     }

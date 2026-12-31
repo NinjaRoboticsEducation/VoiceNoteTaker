@@ -17,6 +17,7 @@ import pytest
 from voicenotetaker.audio.sensevoice_worker import (
     create_worker_server,
     parse_multipart_file,
+    resolve_sensevoice_language,
 )
 
 
@@ -105,6 +106,101 @@ def test_sensevoice_worker_multipart_and_http_contract() -> None:
             assert payload["engine"] == "local-sensevoice"
             assert "hello teleprompter" in payload["text"]
             assert isinstance(payload["latency_ms"], (int, float))
+    finally:
+        server.shutdown()
+        server.server_close()
+        t.join(timeout=2.0)
+
+
+def test_sensevoice_worker_language_pinning_and_single_model_hotswap() -> None:
+    assert resolve_sensevoice_language("en") == "en"
+    assert resolve_sensevoice_language("ja") == "ja"
+    assert resolve_sensevoice_language("zh-Hant") == "zh"
+    assert resolve_sensevoice_language("zh-Hans") == "zh"
+    assert resolve_sensevoice_language("zh") == "zh"
+    assert resolve_sensevoice_language("auto") == "auto"
+    assert resolve_sensevoice_language("") == "auto"
+
+    wav_bytes = _make_wav([1000, -1000, 2000, -2000])
+    loaded_langs: list[str] = []
+
+    class _LangFakeStream:
+        def __init__(self, lang: str) -> None:
+            self.result = SimpleNamespace(text=f"<|{lang}|>decoded-{lang}")
+
+        def accept_waveform(self, _sr: int, _data: Any) -> None:
+            pass
+
+    class _LangFakeRecognizer:
+        def __init__(self, lang: str) -> None:
+            self.lang = lang
+
+        def create_stream(self) -> _LangFakeStream:
+            return _LangFakeStream(self.lang)
+
+        def decode_stream(self, _stream: _LangFakeStream) -> None:
+            pass
+
+    def _factory(lang: str) -> _LangFakeRecognizer:
+        loaded_langs.append(lang)
+        return _LangFakeRecognizer(lang)
+
+    server = create_worker_server(
+        _LangFakeRecognizer("auto"),
+        host="127.0.0.1",
+        port=0,
+        initial_language="auto",
+        recognizer_factory=_factory,
+    )
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        with httpx.Client(timeout=5.0) as client:
+            # First English request swaps auto -> en
+            r1 = client.post(
+                f"{base}/v1/audio/transcriptions",
+                data={"language": "en"},
+                files={"file": ("chunk.wav", wav_bytes, "audio/wav")},
+            )
+            assert r1.status_code == 200
+            assert r1.json()["language"] == "en"
+            assert "decoded-en" in r1.json()["text"]
+            assert loaded_langs == ["en"]
+
+            # Repeated English request reuses the single active recognizer
+            r2 = client.post(
+                f"{base}/v1/audio/transcriptions",
+                data={"language": "en"},
+                files={"file": ("chunk.wav", wav_bytes, "audio/wav")},
+            )
+            assert r2.status_code == 200
+            assert loaded_langs == ["en"]
+
+            # zh-Hant maps to "zh" and hot-swaps the single recognizer
+            r3 = client.post(
+                f"{base}/v1/audio/transcriptions",
+                data={"language": "zh-Hant"},
+                files={"file": ("chunk.wav", wav_bytes, "audio/wav")},
+            )
+            assert r3.status_code == 200
+            assert r3.json()["language"] == "zh"
+            assert "decoded-zh" in r3.json()["text"]
+            assert loaded_langs == ["en", "zh"]
+
+            # zh-Hans also maps to "zh" (no redundant reload!)
+            r4 = client.post(
+                f"{base}/v1/audio/transcriptions",
+                data={"language": "zh-Hans"},
+                files={"file": ("chunk.wav", wav_bytes, "audio/wav")},
+            )
+            assert r4.status_code == 200
+            assert r4.json()["language"] == "zh"
+            assert loaded_langs == ["en", "zh"]
+
+            # Health reports current active pinned language
+            assert client.get(f"{base}/health").json()["language"] == "zh"
     finally:
         server.shutdown()
         server.server_close()

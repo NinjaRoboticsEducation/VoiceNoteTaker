@@ -87,9 +87,10 @@ def test_word_level_matcher_long_sentence_incremental_and_cjk() -> None:
     assert cue_tail.current_index == 1
     assert cue_tail.next_index == 1
 
-    # Tangent ignored
+    # Tangent ignored (holds calmly on single miss)
     tangent = matcher.process_transcript("sorry my dog just barked outside")
-    assert tangent.off_script is True
+    assert tangent.off_script is False
+    assert tangent.tracking_state == "tracking"
     assert matcher.current_index == 1
 
     # Jump resets cleanly and allows manual backward override
@@ -539,7 +540,7 @@ def test_templates_crud_and_builtin_override_reset(
         assert reset_data["reset_builtin"] is True
         yt_after = next(t for t in reset_data["templates"] if t["id"] == "youtube_tutorial")
         assert yt_after["is_customized"] is False
-        assert "Prerequisites & Setup" in _template_sections_text("youtube_tutorial")
+        assert "Quick Setup Overview" in _template_sections_text("youtube_tutorial")
 
         # Delete custom template
         del_resp = client.delete(f"/api/templates/{custom_id}")

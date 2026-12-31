@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import array
+import gc
 import json
 import logging
 import re
 import sys
 import threading
 import time
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -23,6 +25,18 @@ MAX_REQUEST_BYTES = 32 * 1024 * 1024  # 32 MiB safety cap
 
 _BOUNDARY_RE = re.compile(r'boundary=(?:"([^"]+)"|([^\s;]+))', re.IGNORECASE)
 _NAME_RE = re.compile(r'name="([^"]+)"', re.IGNORECASE)
+
+
+def resolve_sensevoice_language(language: str | None) -> str:
+    """Maps VoiceNoteTaker language codes to SenseVoice language codes (en, ja, zh, auto)."""
+    norm = (language or "").strip().lower()
+    if norm == "en" or norm.startswith("en-"):
+        return "en"
+    if norm == "ja" or norm.startswith("ja-"):
+        return "ja"
+    if norm in {"zh", "zh-hant", "zh-hans"} or norm.startswith("zh-"):
+        return "zh"
+    return "auto"
 
 
 def extract_pcm_16k_stdlib(wav_bytes: bytes) -> bytes:
@@ -124,10 +138,15 @@ class _SenseVoiceHTTPServer(ThreadingHTTPServer):
         recognizer: Any,
         sample_rate: int,
         decode_lock: threading.Lock,
+        *,
+        initial_language: str = "auto",
+        recognizer_factory: Callable[[str], Any] | None = None,
     ) -> None:
         self.recognizer = recognizer
         self.sample_rate = sample_rate
         self.decode_lock = decode_lock
+        self.active_language = resolve_sensevoice_language(initial_language)
+        self.recognizer_factory = recognizer_factory
         super().__init__(server_address, handler_cls)
 
 
@@ -155,6 +174,7 @@ class _SenseVoiceHandler(BaseHTTPRequestHandler):
                     "status": "ok",
                     "engine": ENGINE_NAME,
                     "model": MODEL_NAME,
+                    "language": self.server.active_language,
                 },
             )
             return
@@ -180,7 +200,8 @@ class _SenseVoiceHandler(BaseHTTPRequestHandler):
 
         body = self.rfile.read(content_length) if content_length > 0 else b""
         content_type = self.headers.get("Content-Type") or ""
-        wav_bytes, _language = parse_multipart_file(content_type, body)
+        wav_bytes, raw_language = parse_multipart_file(content_type, body)
+        requested_lang = resolve_sensevoice_language(raw_language)
         samples, is_all_zero = decode_wav_to_float_samples(wav_bytes)
         if len(samples) == 0 or is_all_zero:
             latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
@@ -189,6 +210,7 @@ class _SenseVoiceHandler(BaseHTTPRequestHandler):
                 {
                     "text": "",
                     "engine": ENGINE_NAME,
+                    "language": self.server.active_language,
                     "latency_ms": latency_ms,
                 },
             )
@@ -196,10 +218,27 @@ class _SenseVoiceHandler(BaseHTTPRequestHandler):
 
         try:
             with self.server.decode_lock:
+                # Keep strictly 1 active recognizer in RAM: hot-swap only on language switch.
+                if (
+                    self.server.recognizer_factory is not None
+                    and requested_lang != self.server.active_language
+                ):
+                    logger.info(
+                        "Hot-swapping SenseVoice recognizer language %s -> %s",
+                        self.server.active_language,
+                        requested_lang,
+                    )
+                    new_recognizer = self.server.recognizer_factory(requested_lang)
+                    old_recognizer = self.server.recognizer
+                    self.server.recognizer = new_recognizer
+                    self.server.active_language = requested_lang
+                    del old_recognizer
+                    gc.collect()
                 stream = self.server.recognizer.create_stream()
                 stream.accept_waveform(self.server.sample_rate, samples)
                 self.server.recognizer.decode_stream(stream)
                 text = str(getattr(stream.result, "text", "") or "").strip()
+                active_lang = self.server.active_language
         except Exception as exc:
             logger.exception("SenseVoice decode error: %s", exc)
             self._send_json(500, {"detail": "Transcription failed"})
@@ -211,6 +250,7 @@ class _SenseVoiceHandler(BaseHTTPRequestHandler):
             {
                 "text": text,
                 "engine": ENGINE_NAME,
+                "language": active_lang,
                 "latency_ms": latency_ms,
             },
         )
@@ -223,6 +263,8 @@ def create_worker_server(
     port: int = 0,
     sample_rate: int = TARGET_SAMPLE_RATE,
     lock: threading.Lock | None = None,
+    initial_language: str = "auto",
+    recognizer_factory: Callable[[str], Any] | None = None,
 ) -> ThreadingHTTPServer:
     """Creates a minimal loopback-only stdlib ThreadingHTTPServer wrapping SenseVoice."""
     if host not in {"127.0.0.1", "::1", "localhost"}:
@@ -236,6 +278,8 @@ def create_worker_server(
         recognizer=recognizer,
         sample_rate=sample_rate,
         decode_lock=decode_lock,
+        initial_language=initial_language,
+        recognizer_factory=recognizer_factory,
     )
 
 
@@ -285,16 +329,17 @@ def main(argv: list[str] | None = None) -> None:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     model_dir = Path(args.model_dir)
+    init_lang = resolve_sensevoice_language(args.language)
     logger.info(
         "Loading SenseVoice-Small (INT8) from %s (threads=%d, language=%s)",
         model_dir,
         args.threads,
-        args.language,
+        init_lang,
     )
     recognizer = load_sensevoice_recognizer(
         model_dir,
         num_threads=args.threads,
-        language=args.language,
+        language=init_lang,
         use_itn=True,
     )
     server = create_worker_server(
@@ -302,6 +347,13 @@ def main(argv: list[str] | None = None) -> None:
         host=args.host,
         port=args.port,
         sample_rate=TARGET_SAMPLE_RATE,
+        initial_language=init_lang,
+        recognizer_factory=lambda lang: load_sensevoice_recognizer(
+            model_dir,
+            num_threads=args.threads,
+            language=lang,
+            use_itn=True,
+        ),
     )
     logger.info("SenseVoice stdlib worker listening on http://%s:%d", args.host, args.port)
     try:

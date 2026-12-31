@@ -175,7 +175,7 @@
     "customOutlineLabel": "カスタム見出しアウトライン",
     "customOutlineGuide": "1行に1セクション: - セクション名: 任意の補足指示",
     "customOutlinePlaceholder": "- フック (15秒): 課題や驚きの数字で導入\n- ポイント1: 結論と簡単な具体例\n- まとめ・CTA: 次のアクションを提示",
-    "customOutlineExample": "- フック (15秒): 共感できる課題や意外な結果から始める\n- ポイント1: 核心となる考え方を具体例つきで解説\n- ポイント2: 実践的な手順やワークフローを共有\n- よくある落とし穴: 避けるべき失敗を1つ紹介\n- まとめ・CTA: 要点を振り返り次の行動を呼びかける",
+    "customOutlineExample": "## オープニングフック\n視聴者がすぐ共感できる課題から自然に入り、なぜ大切なのかを話します。\n\n## 本論と重要ポイント\n声に出して読みやすい、自然で親しみやすい話し言葉で一つずつ解説します。\n\n## 具体例\n話の内容が伝わる実例やデモを一つ紹介します。\n\n## まとめと次の一歩\n覚えてほしい要点を一言で振り返り、次のアクションにつなげます。",
     "insertExampleBtn": "例を挿入",
     "applyTemplateBtn": "構成台本を生成",
     "tryAnotherTemplateBtn": "テンプレートを再適用",
@@ -368,7 +368,11 @@
     "trackingModeLabel": "追従安全モード",
     "modePresentationSafe": "プレゼン安全",
     "modeStrictLock": "厳密ロック",
-    "trackingModeHint": "プレゼン安全は2文連続一致でジャンプを確定します。厳密ロックは1行ずつ前方にのみ進みます。"
+    "trackingModeHint": "プレゼン安全は2文連続一致でジャンプを確定します。厳密ロックは1行ずつ前方にのみ進みます。",
+    "showAnnotationsWhileTracking": "トラッキング中も注釈を表示",
+    "headingAriaLabel": "セクション見出し",
+    "cueAriaLabel": "発表ヒント",
+    "annotationsHiddenHint": "音声トラッキング中は見出しやヒントを非表示にしています。"
   },
   "askWiki": {
     "title": "Ask Wiki ＆ コンテンツ・リミックス",

@@ -29,9 +29,10 @@ def test_forgiving_teleprompter_multilingual_alignment() -> None:
     matcher = ForgivingTeleprompterMatcher(en_sentences, language="en")
     assert matcher.next_index == 1
 
-    # Off-script tangent -> stays calm, does not jump
+    # Off-script tangent -> stays calm (tracking) and does not jump
     tangent = matcher.process_transcript("haha let me grab a sip of water real quick")
-    assert tangent.off_script is True
+    assert tangent.off_script is False
+    assert tangent.tracking_state == "tracking"
     assert matcher.current_index == 0
     assert matcher.next_index == 1
 
@@ -46,7 +47,10 @@ def test_forgiving_teleprompter_multilingual_alignment() -> None:
     assert cue2.current_index == 2
     assert cue2.next_index == 2
 
-    # Bidirectional nearby rewind (-2) smoothly steps back when speaker repeats an earlier line
+    # Bidirectional nearby rewind (-2) requires cooldown elapsed + 2 confirming frames
+    matcher._last_advance_ts = 0.0
+    r1 = matcher.process_transcript("welcome back")
+    assert r1.current_index == 2
     back_cue = matcher.process_transcript("welcome back to the channel")
     assert back_cue.off_script is False
     assert back_cue.current_index == 0
@@ -202,6 +206,51 @@ async def test_fastapi_endpoints_ask_wiki_and_teleprompter_ws(
             jumped = ws.receive_json()
             assert jumped["current_index"] == 0
             ws.send_json({"type": "stop"})
+
+        # Prepare + WS integration with headings & cues skipped
+        mixed_script = (
+            "# Demo Talk\n"
+            "## Opening Hook\n"
+            "[Pause and smile]\n"
+            "First spoken line on camera today.\n"
+            "## Second Section\n"
+            "> Hint: Slow down here.\n"
+            "Second spoken line follows smoothly.\n"
+        )
+        prep = client.post("/api/teleprompter/prepare", json={"text": mixed_script, "language": "en"})
+        assert prep.status_code == 200
+        prep_data = prep.json()
+        assert prep_data["initial_index"] == 3
+        sents = prep_data["sentences"]
+        assert sents[0]["kind"] == "heading" and sents[0]["speakable"] is False
+        assert sents[2]["kind"] == "cue" and sents[2]["speakable"] is False
+        assert sents[3]["kind"] == "spoken" and sents[3]["speakable"] is True
+        assert sents[6]["kind"] == "spoken" and sents[6]["speakable"] is True
+
+        with client.websocket_connect("/ws/teleprompter") as ws2:
+            ws2.send_json(
+                {
+                    "type": "init",
+                    "sentences": sents,
+                    "language": "en",
+                    "current_index": 0,
+                }
+            )
+            init_cue2 = ws2.receive_json()
+            assert init_cue2["current_index"] == 3
+            assert init_cue2["next_index"] == 6
+            assert ws2.receive_json()["type"] == "status"
+
+            ws2.send_json({"type": "transcript", "text": "spoken line on camera today"})
+            cue_after = ws2.receive_json()
+            assert cue_after["current_index"] == 6
+            assert cue_after["next_index"] == 6
+
+            # Jump onto heading index 4 snaps to first spoken line after it (index 6)
+            ws2.send_json({"type": "jump", "index": 4})
+            jumped2 = ws2.receive_json()
+            assert jumped2["current_index"] == 6
+            ws2.send_json({"type": "stop"})
 
 
 @pytest.mark.asyncio

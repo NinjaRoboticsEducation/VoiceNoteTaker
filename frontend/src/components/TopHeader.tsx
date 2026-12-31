@@ -11,6 +11,7 @@ import {
   Wand2,
 } from 'lucide-react';
 import { SUPPORTED_LOCALES, UILocale, useI18n } from '@/i18n';
+import voiceNoteTakerLogo from '@/assets/voicenotetaker-logo.png';
 import type { AIMode, AppView, HealthStatus } from '@/types/api';
 
 interface TopHeaderProps {
@@ -149,7 +150,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
 
   return (
     <header className="sticky top-0 z-30 flex h-14 w-full items-center justify-between border-b border-white/10 bg-[#1a2332] px-3 text-[#f1faee] sm:px-5">
-      <div className="flex items-center gap-2.5">
+      <div className="flex h-full items-center gap-2.5">
         <button
           type="button"
           onClick={onToggleSidebar}
@@ -162,12 +163,15 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
         <button
           type="button"
           onClick={() => onNavigate('home')}
-          className="flex items-center gap-2.5 rounded-[4px] px-1.5 py-1 text-left hover:bg-[#243247]"
+          className="flex h-full items-center gap-2.5 rounded-[4px] px-1.5 py-0 text-left hover:bg-[#243247]"
         >
-          <span className="flex h-7 w-7 items-center justify-center rounded-[4px] bg-[#2d8b8b] text-white">
-            <Mic className="h-4 w-4" aria-hidden="true" />
-          </span>
-          <span className="font-heading text-sm font-semibold tracking-tight text-white sm:text-base">
+          <img
+            src={voiceNoteTakerLogo}
+            alt=""
+            aria-hidden="true"
+            className="my-[5px] h-[calc(100%-10px)] w-auto shrink-0 object-contain"
+          />
+          <span className="font-heading text-xl font-bold leading-none tracking-tight text-white sm:text-2xl">
             {t('app.name')}
           </span>
         </button>

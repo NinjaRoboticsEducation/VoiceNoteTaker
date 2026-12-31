@@ -175,7 +175,7 @@
     "customOutlineLabel": "Custom Section Outline",
     "customOutlineGuide": "One section per line: - Section Name: optional guidance",
     "customOutlinePlaceholder": "- Hook (15s): Open with a relatable pain point or surprising stat\n- Key Point 1: Explain the core idea with one quick example\n- Summary & CTA: Wrap up with one clear next step",
-    "customOutlineExample": "- Hook (15s): Open with the problem or surprising result\n- Key Point 1: Break down the main concept with a concrete example\n- Key Point 2: Share the practical workflow or steps\n- Common Pitfall: Mention one mistake to avoid\n- Summary & CTA: Recap the takeaway and invite action",
+    "customOutlineExample": "## Opening Hook\nStart with the everyday problem your audience feels right away, then explain why it matters.\n\n## Main Story & Key Points\nWalk through each idea in plain, conversational sentences meant to be read aloud smoothly.\n\n## Practical Example\nShare one real story or demo that brings the idea to life.\n\n## Closing Takeaway\nWrap up with one clear takeaway and invite your audience to take the next step.",
     "insertExampleBtn": "Insert Example",
     "applyTemplateBtn": "Generate Structured Script",
     "tryAnotherTemplateBtn": "Re-apply Template",
@@ -368,7 +368,11 @@
     "trackingModeLabel": "Tracking Safety Mode",
     "modePresentationSafe": "Presentation Safe",
     "modeStrictLock": "Strict Lock",
-    "trackingModeHint": "Presentation Safe confirms jumps across 2 lines; Strict Lock only moves forward one line at a time."
+    "trackingModeHint": "Presentation Safe confirms jumps across 2 lines; Strict Lock only moves forward one line at a time.",
+    "showAnnotationsWhileTracking": "Show annotations while tracking",
+    "headingAriaLabel": "Section heading",
+    "cueAriaLabel": "Presentation cue",
+    "annotationsHiddenHint": "Headings and cues are hidden while voice tracking is active."
   },
   "askWiki": {
     "title": "Ask Wiki & Content Remixing Studio",

@@ -53,6 +53,89 @@ LANGUAGE_LABELS = {
 
 _CJK_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
 
+SPOKEN_SCRIPT_STYLE_RULES = (
+    "SPOKEN PRESENTATION STYLE RULES (WRITE FOR THE EAR, NOT THE PAGE):\n"
+    "1. Produce natural, plain, conversational spoken prose meant to be read aloud directly to an audience "
+    "('you', 'we', natural spoken rhythm). Keep sentences clear and breathable (typically 12-25 English words, "
+    "or natural spoken clauses in Japanese/Chinese).\n"
+    "2. NO AI note-taking formatting or stiff written phrasing:\n"
+    "   - Never use dash or colon definitions (e.g., avoid 'VoiceNoteTaker – An AI note-taking tool', "
+    "'Visual Moats: A unique style', or 'Step 1 — Install'). Write complete spoken clauses instead.\n"
+    "   - Never emit fragmented bullet lists or bold lead-in labels in spoken prose (e.g., avoid "
+    "'- **Fast Setup:** Runs locally in minutes.'). Convert lists into flowing spoken sentences with "
+    "natural verbal signposts ('First, ...', 'Second, ...', 'Next, ...', 'And finally, ...').\n"
+    "   - Never use slash pairs ('fast/accurate', 'and/or') or scatter inline **bold**/*italic* clutter "
+    "inside spoken sentences. Spell them out naturally ('fast and accurate', 'or').\n"
+    "3. Language-specific spoken rewrite examples:\n"
+    "   - English (en): Avoid 'VoiceNoteTaker – An AI note-taking tool' -> "
+    "Write 'VoiceNoteTaker, which is an AI note-taking tool.'\n"
+    "   - Japanese (ja): Use natural spoken です・ます phrasing. Avoid 'VoiceNoteTaker — AIノートツール' "
+    "or '・特徴：高速' -> Write 'VoiceNoteTakerは、AIを活用したノート作成ツールです。'\n"
+    "   - Traditional Chinese (zh-Hant): Use natural spoken phrasing (台灣常用口語講稿風格). "
+    "Avoid 'VoiceNoteTaker — AI 筆記工具' or '重點一：速度' -> "
+    "Write 'VoiceNoteTaker 是一款 AI 筆記工具，第一個重點就是它的速度很快。'\n"
+    "   - Simplified Chinese (zh-Hans): Use natural spoken phrasing. "
+    "Avoid 'VoiceNoteTaker — AI 笔记工具' or '重点一：速度' -> "
+    "Write 'VoiceNoteTaker 是一款 AI 笔记工具，第一个重点就是它的速度很快。'\n"
+    "4. Clean separation of annotations vs. spoken lines:\n"
+    "   - Put section headings ONLY on dedicated Markdown heading lines (e.g., '## Opening Hook').\n"
+    "   - If the draft or outline calls for a stage hint or slide reminder, put it ONLY on its own "
+    "dedicated cue line ('[Cue: ...]' or '> Hint: ...') — NEVER inline inside a spoken sentence.\n"
+    "5. Preserve 100% of the speaker's facts, numbers, names, and authentic voice. Never invent facts."
+)
+
+_DEFAULT_SPEAKING_STYLE = (
+    "Natural, conversational spoken presentation script written to be read aloud smoothly to an audience."
+)
+
+_DEDICATED_CUE_PREFIX_RE = re.compile(
+    r"^(?:cue|hint|tip|note|visual|slide|b-?roll|stage\s+direction|tone|delivery|pacing)\s*[:：]|"
+    r"^(?:提示|備註|备注|演出|ヒント|メモ|スライド)\s*[:：]",
+    re.IGNORECASE,
+)
+_WHOLE_LINE_BRACKET_RE = re.compile(
+    r"^(?:\[[^\[\]\r\n]+\]|\([^()\r\n]+\)|【[^【】\r\n]+】|（[^（）\r\n]+）)$"
+)
+_HR_LINE_RE = re.compile(r"^(?:---|\*\*\*|___)\s*$")
+_INLINE_BOLD_STAR_RE = re.compile(r"\*\*([^*\r\n]+?)\*\*")
+_INLINE_BOLD_UNDER_RE = re.compile(r"__([^_\r\n]+?)__")
+_PROSE_BULLET_PREFIX_RE = re.compile(r"^[-*+]\s+")
+
+
+def _is_preserved_annotation_line(stripped: str) -> bool:
+    if not stripped:
+        return True
+    if stripped.startswith("#") or stripped.startswith(">"):
+        return True
+    if _HR_LINE_RE.match(stripped):
+        return True
+    if _WHOLE_LINE_BRACKET_RE.match(stripped):
+        return True
+    if _DEDICATED_CUE_PREFIX_RE.match(stripped):
+        return True
+    return False
+
+
+def _clean_spoken_script_formatting(text: str) -> str:
+    """Gently strips stray inline **bold**/__bold__ and bare prose bullets without touching headings, cues, or facts."""
+    if not text:
+        return text
+    cleaned_lines: list[str] = []
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if _is_preserved_annotation_line(stripped):
+            cleaned_lines.append(raw_line)
+            continue
+        # Preserve standalone bold-only title lines (treated as headings by teleprompter classifier)
+        if re.fullmatch(r"(?:\*\*[^*\r\n]+?\*\*|__[^_\r\n]+?__)", stripped):
+            cleaned_lines.append(raw_line)
+            continue
+        line = _PROSE_BULLET_PREFIX_RE.sub("", stripped)
+        line = _INLINE_BOLD_STAR_RE.sub(r"\1", line)
+        line = _INLINE_BOLD_UNDER_RE.sub(r"\1", line)
+        cleaned_lines.append(line)
+    return "\n".join(cleaned_lines)
+
 
 class _DeferredUnreachableLlm(BaseLlm):
     """Placeholder BaseLlm so unused workflow nodes never trigger eager model resolution."""
@@ -79,6 +162,16 @@ def _template_sections_text(template_id: str, custom_outline: str = "") -> str:
     default_tpl = get_template("default_hook_middle_end")
     sections = default_tpl["sections"] if default_tpl and default_tpl.get("sections") else BUILTIN_TEMPLATES[0]["sections"]
     return "\n".join(f"- {sec}" for sec in sections)
+
+
+def _template_speaking_style_text(template_id: str) -> str:
+    tpl = get_template(template_id)
+    if tpl and str(tpl.get("speaking_style") or "").strip():
+        return str(tpl["speaking_style"]).strip()
+    default_tpl = get_template("default_hook_middle_end")
+    if default_tpl and str(default_tpl.get("speaking_style") or "").strip():
+        return str(default_tpl["speaking_style"]).strip()
+    return _DEFAULT_SPEAKING_STYLE
 
 
 def split_text_into_segments(
@@ -201,18 +294,22 @@ def _after_polishing_agent(callback_context: CallbackContext) -> types.Content |
 def _structure_before_model(
     callback_context: CallbackContext, llm_request: LlmRequest
 ) -> LlmResponse | None:
-    """Injects the cleaned draft and chosen template outline into the structuring LLM request."""
+    """Injects the cleaned draft, chosen template outline, and spoken-first rules into the structuring LLM request."""
     lang = str(callback_context.state.get("speaking_language") or "en")
     cleaned = str(callback_context.state.get("stage1_cleaned_draft") or "")
     template_id = str(callback_context.state.get("template_id") or "default_hook_middle_end")
     custom_outline = str(callback_context.state.get("custom_outline") or "")
     sections = _template_sections_text(template_id, custom_outline)
+    speaking_style = _template_speaking_style_text(template_id)
     lang_label = LANGUAGE_LABELS.get(lang, lang)
     prompt = (
         f"Language: {lang_label} ({lang}).\n"
-        "Reorganize and polish the cleaned draft below into a camera-ready presentation script following these exact sections:\n"
+        f"Delivery Style: {speaking_style}\n\n"
+        f"{SPOKEN_SCRIPT_STYLE_RULES}\n\n"
+        "Reorganize and polish the cleaned draft below into a camera-ready spoken presentation script following these exact sections:\n"
         f"{sections}\n\n"
-        "Keep every factual point complete and authentic. Output clean Markdown headings for each section.\n\n"
+        "Keep every factual point complete and authentic. Output clean Markdown headings (## ...) on their own lines for each section, "
+        "and natural spoken sentences underneath.\n\n"
         f"Cleaned Draft:\n{cleaned}"
     )
     llm_request.contents = [types.Content(role="user", parts=[types.Part(text=prompt)])]
@@ -691,13 +788,18 @@ def build_polishing_workflow(
 
     resolved_structure_llm = _resolve_structure_llm()
 
-    def _build_structure_prompt(lang_code: str, sections_text: str, body: str) -> str:
+    def _build_structure_prompt(
+        lang_code: str, sections_text: str, body: str, speaking_style: str = _DEFAULT_SPEAKING_STYLE
+    ) -> str:
         lang_label = LANGUAGE_LABELS.get(lang_code, lang_code)
         return (
             f"Language: {lang_label} ({lang_code}).\n"
-            "Reorganize and polish the cleaned draft below into a camera-ready presentation script following these exact sections:\n"
+            f"Delivery Style: {speaking_style}\n\n"
+            f"{SPOKEN_SCRIPT_STYLE_RULES}\n\n"
+            "Reorganize and polish the cleaned draft below into a camera-ready spoken presentation script following these exact sections:\n"
             f"{sections_text}\n\n"
-            "Keep every factual point complete and authentic. Output clean Markdown headings for each section.\n\n"
+            "Keep every factual point complete and authentic. Output clean Markdown headings (## ...) on their own lines for each section, "
+            "and natural spoken sentences underneath.\n\n"
             f"Cleaned Draft:\n{body}"
         )
 
@@ -716,16 +818,22 @@ def build_polishing_workflow(
         )
 
     def _build_reduce_script_prompt(
-        lang_code: str, sections_text: str, combined_notes: str
+        lang_code: str,
+        sections_text: str,
+        combined_notes: str,
+        speaking_style: str = _DEFAULT_SPEAKING_STYLE,
     ) -> str:
         lang_label = LANGUAGE_LABELS.get(lang_code, lang_code)
         return (
             f"Language: {lang_label} ({lang_code}).\n"
+            f"Delivery Style: {speaking_style}\n\n"
+            f"{SPOKEN_SCRIPT_STYLE_RULES}\n\n"
             "Synthesize the structured segment notes below into ONE cohesive, camera-ready spoken presentation script "
             "following these exact sections:\n"
             f"{sections_text}\n\n"
+            "Convert ALL bulleted or fragmented notes back into continuous, natural spoken sentences meant to be read aloud. "
             "Preserve every important fact, example, and number from the notes, remove redundancy across segments, "
-            "and write smooth spoken transitions with clean Markdown headings for each section.\n\n"
+            "and write smooth spoken transitions with clean Markdown headings (## ...) on their own lines for each section.\n\n"
             f"Combined Section Notes:\n{combined_notes}"
         )
 
@@ -779,10 +887,13 @@ def build_polishing_workflow(
         template_id = str(ctx.state.get("template_id") or "default_hook_middle_end")
         custom_outline = str(ctx.state.get("custom_outline") or "")
         sections = _template_sections_text(template_id, custom_outline)
+        speaking_style = _template_speaking_style_text(template_id)
 
         system_instruction = (
-            "You are a presentation script coach. Reorganize drafts into clear spoken presentation scripts "
-            "following the requested section outline without dropping factual details."
+            "You are a presentation script coach. Reorganize drafts into natural, plain, conversational spoken "
+            "presentation scripts meant to be read aloud directly on a teleprompter, following the requested section "
+            "outline without dropping factual details.\n\n"
+            f"{SPOKEN_SCRIPT_STYLE_RULES}"
         )
         segments = split_text_into_segments(cleaned, target_words=650, target_cjk_chars=1600)
 
@@ -795,7 +906,7 @@ def build_polishing_workflow(
                     "message": "Structuring presentation script with AI...",
                 },
             )
-            prompt = _build_structure_prompt(lang, sections, cleaned)
+            prompt = _build_structure_prompt(lang, sections, cleaned, speaking_style=speaking_style)
             structured_output = await _stream_structure_llm(
                 ctx,
                 prompt,
@@ -879,7 +990,7 @@ def build_polishing_workflow(
                 },
             )
             reduce_prompt = _build_reduce_script_prompt(
-                lang, sections, "\n\n".join(mapped_parts)
+                lang, sections, "\n\n".join(mapped_parts), speaking_style=speaking_style
             )
             structured_output = await _stream_structure_llm(
                 ctx,
@@ -887,6 +998,9 @@ def build_polishing_workflow(
                 system_instruction=system_instruction,
                 emit_tokens=True,
             )
+
+        if structured_output:
+            structured_output = _clean_spoken_script_formatting(structured_output)
 
         if lang in ("zh-Hant", "zh-Hans") and structured_output:
             structured_output = normalize_chinese_script(structured_output, lang)

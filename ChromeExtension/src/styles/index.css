@@ -1,0 +1,290 @@
+@import "tailwindcss";
+
+:root {
+  --color-navy-shell: #1a2332;
+  --color-navy-elevated: #243247;
+  --color-navy-deep: #121926;
+  --color-teal-primary: #2d8b8b;
+  --color-teal-hover: #237171;
+  --color-seafoam-accent: #a8dadc;
+  --color-cream-canvas: #f1faee;
+  --color-white-sheet: #ffffff;
+  --color-ink-primary: #1a2332;
+  --color-ink-secondary: #4a5b6c;
+  --color-border-hairline: rgba(26, 35, 50, 0.12);
+  --color-record-live: #c93b3b;
+  --color-record-hover: #a82e2e;
+  --color-status-amber: #b8732a;
+  --color-status-amber-bg: #fdf5eb;
+  --color-status-amber-ink: #8f5414;
+
+  --font-heading: "IBM Plex Sans", "Noto Sans JP", "Noto Sans TC", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-body: "Plus Jakarta Sans", "Noto Sans JP", "Noto Sans TC", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background-color: var(--color-cream-canvas);
+    color: var(--color-ink-primary);
+    font-family: var(--font-body);
+    line-height: 1.55;
+    text-align: start;
+    overflow-x: hidden;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: var(--font-heading);
+    letter-spacing: -0.015em;
+    text-wrap: balance;
+  }
+
+  button,
+  [role="button"] {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  [role="button"][aria-disabled="true"] {
+    cursor: not-allowed;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2px solid var(--color-teal-primary);
+    outline-offset: 2px;
+  }
+
+  /* Slim, unobtrusive scrollbars tailored for 360-420px Chrome Side Panel */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(26, 35, 50, 0.22) transparent;
+  }
+}
+
+.font-heading {
+  font-family: var(--font-heading);
+}
+
+.font-body {
+  font-family: var(--font-body);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.hairline-border {
+  border: 1px solid var(--color-border-hairline);
+}
+
+.modal-shadow {
+  box-shadow: 0 8px 28px rgba(26, 35, 50, 0.18);
+}
+
+/* Native <dialog> scroll containment & backdrop */
+dialog:modal {
+  overscroll-behavior: contain;
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+}
+
+dialog::backdrop {
+  background: rgba(18, 25, 38, 0.62);
+  backdrop-filter: blur(2px);
+  overscroll-behavior: contain;
+}
+
+/* Side panel narrow layout helpers */
+.sidepanel-shell {
+  width: 100%;
+  min-width: 320px;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background-color: var(--color-cream-canvas);
+}
+
+/* Dedicated drag handle UX */
+.drag-handle {
+  cursor: grab;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.drag-handle:active {
+  cursor: grabbing;
+}
+
+/* Accessible visually-hidden utility for live announcements */
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+/* Animated recording waveform pulse */
+@keyframes wave-pulse {
+  0%, 100% {
+    transform: scaleY(0.35);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.wave-bar {
+  animation: wave-pulse 0.9s ease-in-out infinite;
+  transform-origin: center bottom;
+}
+
+/* Subtle live dot pulse */
+@keyframes live-dot-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
+}
+
+.live-dot {
+  animation: live-dot-pulse 1.2s ease-in-out infinite;
+}
+
+/* Native <progress> custom styling (AI progress, SenseVoice download, Chrome AI download, recording cap) */
+progress.studio-progress {
+  appearance: none;
+  border: 0 solid;
+  overflow: clip;
+  container-type: inline-size;
+  --progress-bar-radius: 1e5px;
+  --progress-bar-indeterminate-size: 32%;
+  --progress-bar-indeterminate-animation-duration: 1.4s;
+  border-radius: var(--progress-bar-radius);
+  background: var(--progress-bar-track, rgba(26, 35, 50, 0.12));
+  box-shadow: inset 0 1px 2px rgba(26, 35, 50, 0.08);
+}
+
+progress.studio-progress:dir(rtl) {
+  --progress-bar-indeterminate-animation: progress-bar-indeterminate var(--progress-bar-indeterminate-animation-duration) infinite linear reverse;
+}
+
+progress.studio-progress:indeterminate {
+  --progress-bar-animation: var(
+    --progress-bar-indeterminate-animation,
+    progress-bar-indeterminate var(--progress-bar-indeterminate-animation-duration) infinite linear
+  );
+}
+
+progress.studio-progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+progress.studio-progress::-webkit-progress-value {
+  background: var(--progress-bar-fill, var(--color-teal-primary));
+  border-radius: var(--progress-bar-radius);
+  transition: inline-size 0.25s ease, background-color 0.2s ease;
+  animation: var(--progress-bar-animation, revert-rule);
+}
+
+progress.studio-progress::-moz-progress-bar {
+  background: var(--progress-bar-fill, var(--color-teal-primary));
+  border-radius: var(--progress-bar-radius);
+  transition: inline-size 0.25s ease, background-color 0.2s ease;
+  animation: var(--progress-bar-animation, revert-rule);
+}
+
+progress.studio-progress-amber {
+  --progress-bar-fill: var(--color-status-amber);
+}
+
+progress.studio-progress-danger {
+  --progress-bar-fill: var(--color-record-live);
+}
+
+progress.studio-progress-dark {
+  --progress-bar-track: rgba(241, 250, 238, 0.16);
+  --progress-bar-fill: var(--color-seafoam-accent);
+}
+
+@keyframes progress-bar-indeterminate {
+  from,
+  to {
+    inline-size: var(--progress-bar-indeterminate-size);
+    margin-right: auto;
+  }
+  from {
+    translate: -100%;
+  }
+  to {
+    translate: 100cqi;
+  }
+}
+
+/* Teleprompter themes */
+.tp-theme-navy {
+  background-color: #1a2332;
+  color: #f1faee;
+  border-color: rgba(168, 218, 220, 0.18);
+}
+
+.tp-theme-contrast {
+  background-color: #090d14;
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.22);
+}
+
+.tp-theme-warm {
+  background-color: #24211e;
+  color: #fef3dc;
+  border-color: rgba(245, 208, 138, 0.24);
+}
+
+.tp-theme-seafoam {
+  background-color: #132a2e;
+  color: #e6f7f5;
+  border-color: rgba(168, 218, 220, 0.28);
+}
+
+/* Document PiP window body polish */
+.pip-body {
+  margin: 0;
+  padding: 0;
+  height: 100vh;
+  overflow: hidden;
+  font-family: var(--font-body);
+}
+
+/* Respect reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  .wave-bar,
+  .live-dot {
+    animation: none;
+  }
+  progress.studio-progress {
+    --progress-bar-indeterminate-animation-duration: 10s;
+  }
+}

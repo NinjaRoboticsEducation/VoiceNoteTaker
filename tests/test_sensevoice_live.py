@@ -389,6 +389,7 @@ def test_sensevoice_worker_wav_decoder_and_mocked_endpoints() -> None:
                 "status": "ok",
                 "engine": "local-sensevoice",
                 "model": "sensevoice-small-int8",
+                "language": "auto",
             }
 
             # Pure silence skips recognizer decode and returns empty text

@@ -96,21 +96,179 @@ type PromptTheme = 'navy' | 'contrast' | 'warm' | 'seafoam';
 type TrackingState = 'tracking' | 'off_script' | 'relocking';
 type TrackingMode = 'presentation' | 'strict_lock';
 
-function splitSentencesLocal(text: string): TeleprompterSentence[] {
-  const cleaned = text.replace(/^---[\s\S]*?---\s*/m, '').trim();
-  if (!cleaned) return [];
-  const rawParts = cleaned
-    .split(/(?<=[.!?。！？])\s+|\n+/)
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0 && !s.startsWith('#'));
-  if (rawParts.length === 0) {
-    return cleaned
-      .split(/\n+/)
-      .map((s) => s.trim())
-      .filter(Boolean)
-      .map((t, index) => ({ index, text: t }));
+const YAML_FRONTMATTER_RE = /^---\s*\r?\n[\s\S]*?\r?\n---\s*(?:\r?\n|$)/;
+const HR_LINE_RE = /^(?:---|\*\*\*|___)\s*$/;
+const MD_HEADING_RE = /^#{1,6}\s+(.+)$/;
+const BOLD_ONLY_RE = /^(?:\*\*([^*\r\n]+?)\*\*|__([^_\r\n]+?)__)$/;
+const WHOLE_LINE_CUE_RE =
+  /^(?:\[[^[\]\r\n]+\]|\([^()\r\n]+\)|【[^【】\r\n]+】|（[^（）\r\n]+）)$/;
+const CUE_PREFIX_RE =
+  /^(?:cue|hint|tip|note|visual|slide|b-?roll|stage\s+direction|tone|delivery|pacing)\s*[:：]|^(?:提示|備註|备注|演出|ヒント|メモ|スライド)\s*[:：]/i;
+const STRUCTURAL_LABEL_RE =
+  /^(?:(?:section|part|slide|chapter|act|scene)\s+[0-9]+(?:\.[0-9]+)?\s*[:：\-–—・]|第\s*[0-9０-９一二三四五六七八九十百]+\s*[章節节段幕回部編编]\s*[:：\-–—・]|(?:パート|スライド)\s*[0-9０-９一二三四五六七八九十]+\s*[:：\-–—・])/i;
+const INLINE_CUE_RE =
+  /\[[^[\]\r\n]{1,60}\]|【[^【】\r\n]{1,60}】|\([^()\r\n]{1,40}\)|（[^（）\r\n]{1,40}）/g;
+const INLINE_BOLD_STAR_RE = /\*\*([^*\r\n]+?)\*\*/g;
+const INLINE_BOLD_UNDER_RE = /__([^_\r\n]+?)__/g;
+const LIST_PREFIX_RE = /^(?:[-*+]|\d+\.)\s+/;
+const HAS_WORD_TOKEN_RE = /[a-z0-9\u4e00-\u9fff\u3040-\u30ff\u31f0-\u31ff]/i;
+const SENT_END_RE = /([.!?。！？]+)(["”’')）」』】]*)/g;
+
+function splitProseSentences(proseLine: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  const length = proseLine.length;
+  SENT_END_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = SENT_END_RE.exec(proseLine)) !== null) {
+    const punct = m[1];
+    const end = m.index + m[0].length;
+    const isCjkEnd = /[。！？]/.test(punct);
+    const hasWsOrEof = end >= length || /\s/.test(proseLine[end]);
+    if (!isCjkEnd && !hasWsOrEof) {
+      continue;
+    }
+    const chunk = proseLine.slice(start, end).trim();
+    if (chunk) parts.push(chunk);
+    start = end;
   }
-  return rawParts.map((t, index) => ({ index, text: t }));
+  const tail = proseLine.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+function stripInlineBold(text: string): string {
+  return text.replace(INLINE_BOLD_STAR_RE, '$1').replace(INLINE_BOLD_UNDER_RE, '$1');
+}
+
+function stripInlineCues(text: string): string {
+  return text
+    .replace(INLINE_CUE_RE, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+    .replace(/\s+([,.!?;:。！？、；：])/g, '$1');
+}
+
+function splitSentencesLocal(text: string): TeleprompterSentence[] {
+  const body = text.replace(YAML_FRONTMATTER_RE, '').trim();
+  if (!body) return [];
+
+  const rawItems: Array<{ text: string; kind: 'spoken' | 'heading' | 'cue'; speakable: boolean }> =
+    [];
+
+  for (const rawLine of body.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || HR_LINE_RE.test(line)) continue;
+
+    const mdHeading = MD_HEADING_RE.exec(line);
+    if (mdHeading) {
+      const inner = mdHeading[1].trim();
+      const boldWrap = BOLD_ONLY_RE.exec(inner);
+      const headingText = stripInlineBold(boldWrap ? (boldWrap[1] ?? boldWrap[2] ?? inner) : inner).trim();
+      if (headingText) {
+        rawItems.push({ text: headingText, kind: 'heading', speakable: false });
+      }
+      continue;
+    }
+
+    if (line.startsWith('>')) {
+      const noteText = line.replace(/^>\s*/, '').trim();
+      if (noteText) {
+        rawItems.push({ text: noteText, kind: 'cue', speakable: false });
+      }
+      continue;
+    }
+
+    if (WHOLE_LINE_CUE_RE.test(line) || CUE_PREFIX_RE.test(line)) {
+      rawItems.push({ text: line, kind: 'cue', speakable: false });
+      continue;
+    }
+
+    const boldMatch = BOLD_ONLY_RE.exec(line);
+    if (boldMatch) {
+      const titleText = (boldMatch[1] ?? boldMatch[2] ?? '').trim();
+      if (titleText) {
+        rawItems.push({ text: titleText, kind: 'heading', speakable: false });
+      }
+      continue;
+    }
+
+    const strippedBullet = line.replace(LIST_PREFIX_RE, '').trim();
+    if (
+      strippedBullet.length <= 60 &&
+      STRUCTURAL_LABEL_RE.test(strippedBullet) &&
+      !/[.!?。！？].+\S/.test(strippedBullet)
+    ) {
+      rawItems.push({ text: stripInlineBold(strippedBullet), kind: 'heading', speakable: false });
+      continue;
+    }
+
+    const proseLine = stripInlineBold(strippedBullet);
+    if (!proseLine) continue;
+    const parts = splitProseSentences(proseLine);
+    for (const part of parts) {
+      const sent = part.trim();
+      if (!sent) continue;
+      if (WHOLE_LINE_CUE_RE.test(sent) || CUE_PREFIX_RE.test(sent)) {
+        rawItems.push({ text: sent, kind: 'cue', speakable: false });
+        continue;
+      }
+      const matchText = stripInlineCues(sent);
+      if (!matchText || !HAS_WORD_TOKEN_RE.test(matchText)) {
+        rawItems.push({ text: sent, kind: 'cue', speakable: false });
+        continue;
+      }
+      rawItems.push({ text: sent, kind: 'spoken', speakable: true });
+    }
+  }
+
+  if (rawItems.length === 0) return [];
+  const hasSpeakable = rawItems.some((item) => item.speakable);
+  return rawItems.map((item, index) => ({
+    index,
+    text: item.text,
+    kind: item.kind,
+    speakable: hasSpeakable ? item.speakable : true,
+  }));
+}
+
+function isSpeakableSentence(seg: TeleprompterSentence | undefined): boolean {
+  if (!seg) return false;
+  if (typeof seg.speakable === 'boolean') return seg.speakable;
+  return seg.kind !== 'heading' && seg.kind !== 'cue';
+}
+
+function getFirstSpeakableIndex(items: TeleprompterSentence[]): number {
+  const found = items.findIndex((s) => isSpeakableSentence(s));
+  return found >= 0 ? found : 0;
+}
+
+function snapToSpeakableIndex(items: TeleprompterSentence[], idx: number): number {
+  if (items.length === 0) return 0;
+  const clamped = Math.max(0, Math.min(items.length - 1, idx));
+  for (let i = clamped; i < items.length; i++) {
+    if (isSpeakableSentence(items[i])) return i;
+  }
+  for (let i = clamped - 1; i >= 0; i--) {
+    if (isSpeakableSentence(items[i])) return i;
+  }
+  return clamped;
+}
+
+function getNextSpeakableIndex(items: TeleprompterSentence[], fromIdx: number): number {
+  if (items.length === 0) return 0;
+  for (let i = Math.max(0, fromIdx + 1); i < items.length; i++) {
+    if (isSpeakableSentence(items[i])) return i;
+  }
+  return snapToSpeakableIndex(items, fromIdx);
+}
+
+function getPrevSpeakableIndex(items: TeleprompterSentence[], fromIdx: number): number {
+  if (items.length === 0) return 0;
+  for (let i = Math.min(items.length - 1, fromIdx - 1); i >= 0; i--) {
+    if (isSpeakableSentence(items[i])) return i;
+  }
+  return snapToSpeakableIndex(items, fromIdx);
 }
 
 function toLiveAudioMode(engine: string): LiveAudioMode | null {
@@ -146,11 +304,21 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
   const preferCloudLive =
     aiMode === 'cloud' || (aiMode === 'hybrid' && teleprompterProvider === 'gemini');
 
-  const [sentences, setSentences] = useState<TeleprompterSentence[]>(() =>
-    target ? splitSentencesLocal(target.script) : [],
+  const initialLocalSentences = useMemo(
+    () => (target ? splitSentencesLocal(target.script) : []),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
   );
-  const [currentIndex, setCurrentIndex] = useState(0);
-  const [nextIndex, setNextIndex] = useState(1);
+  const initialFirstSpeakable = useMemo(
+    () => getFirstSpeakableIndex(initialLocalSentences),
+    [initialLocalSentences],
+  );
+  const [sentences, setSentences] = useState<TeleprompterSentence[]>(initialLocalSentences);
+  const [currentIndex, setCurrentIndex] = useState(initialFirstSpeakable);
+  const [nextIndex, setNextIndex] = useState(() =>
+    getNextSpeakableIndex(initialLocalSentences, initialFirstSpeakable),
+  );
+  const [showAnnotationsWhileTracking, setShowAnnotationsWhileTracking] = useState(false);
   const [engineName, setEngineName] = useState(
     preferCloudLive ? 'gemini_live' : 'local-sensevoice',
   );
@@ -233,9 +401,10 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
   useEffect(() => {
     if (!target || !target.script.trim()) return;
     const localSplit = splitSentencesLocal(target.script);
+    const localStart = getFirstSpeakableIndex(localSplit);
     setSentences(localSplit);
-    setCurrentIndex(0);
-    setNextIndex(localSplit.length > 1 ? 1 : 0);
+    setCurrentIndex(localStart);
+    setNextIndex(getNextSpeakableIndex(localSplit, localStart));
     setHeardText('');
     setInterimHeardText('');
     setFallbackNotice(null);
@@ -257,7 +426,12 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
         if (cancelled) return;
         if (Array.isArray(res.sentences) && res.sentences.length > 0) {
           setSentences(res.sentences);
-          setNextIndex(res.sentences.length > 1 ? 1 : 0);
+          const apiStart =
+            typeof res.initial_index === 'number'
+              ? snapToSpeakableIndex(res.sentences, res.initial_index)
+              : getFirstSpeakableIndex(res.sentences);
+          setCurrentIndex(apiStart);
+          setNextIndex(getNextSpeakableIndex(res.sentences, apiStart));
         }
         if (res.engine) setEngineName(res.engine);
       })
@@ -510,12 +684,18 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
       isListeningRef.current = true;
 
       ws.onopen = () => {
+        const startIdx = snapToSpeakableIndex(sentences, currentIndex);
         ws.send(
           JSON.stringify({
             type: 'init',
-            sentences: sentences.map((s) => s.text),
+            sentences: sentences.map((s) => ({
+              index: s.index,
+              text: s.text,
+              kind: s.kind ?? 'spoken',
+              speakable: isSpeakableSentence(s),
+            })),
             language,
-            current_index: currentIndex,
+            current_index: startIdx,
             tracking_mode: trackingMode,
           }),
         );
@@ -713,24 +893,25 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
 
   const jumpToLine = useCallback(
     (idx: number) => {
-      const clamped = Math.max(0, Math.min(sentences.length - 1, idx));
+      const targetIdx = snapToSpeakableIndex(sentences, idx);
       jumpEpochRef.current += 1;
       manualCooldownUntilRef.current = Date.now() + 500;
       clearUndoJump();
       setIntraProgress(0);
       setTrackingState('tracking');
-      setCurrentIndex(clamped);
-      setNextIndex(Math.min(sentences.length - 1, clamped + 1));
+      setCurrentIndex(targetIdx);
+      setNextIndex(getNextSpeakableIndex(sentences, targetIdx));
       if (wsRef.current?.readyState === WebSocket.OPEN) {
         wsRef.current.send(
-          JSON.stringify({ type: 'jump', index: clamped, epoch: jumpEpochRef.current }),
+          JSON.stringify({ type: 'jump', index: targetIdx, epoch: jumpEpochRef.current }),
         );
       }
     },
-    [clearUndoJump, sentences.length],
+    [clearUndoJump, sentences],
   );
 
-  // Keyboard shortcuts: Space/ArrowDown -> next, ArrowUp -> previous, Z/Backspace -> undo auto-jump, Escape -> exit
+  // Keyboard shortcuts: Space/ArrowDown/ArrowRight -> next speakable, ArrowUp/ArrowLeft -> prev speakable,
+  // Home -> first speakable, Z/Backspace -> undo auto-jump, Escape -> exit
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (
@@ -753,17 +934,20 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
       ) {
         e.preventDefault();
         jumpToLine(undoJumpTarget.fromIndex);
-      } else if (e.key === ' ' || e.key === 'ArrowDown') {
+      } else if (e.key === 'Home') {
         e.preventDefault();
-        jumpToLine(currentIndex + 1);
-      } else if (e.key === 'ArrowUp') {
+        jumpToLine(getFirstSpeakableIndex(sentences));
+      } else if (e.key === ' ' || e.key === 'ArrowDown' || e.key === 'ArrowRight') {
         e.preventDefault();
-        jumpToLine(currentIndex - 1);
+        jumpToLine(getNextSpeakableIndex(sentences, currentIndex));
+      } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
+        e.preventDefault();
+        jumpToLine(getPrevSpeakableIndex(sentences, currentIndex));
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [currentIndex, jumpToLine, onExit, stopVoiceTracking, undoJumpTarget]);
+  }, [currentIndex, jumpToLine, onExit, sentences, stopVoiceTracking, undoJumpTarget]);
 
   // Smooth scroll to keep next cue centered in eye-line
   useEffect(() => {
@@ -773,7 +957,7 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
     });
   }, [currentIndex, nextIndex]);
 
-  // Optional gentle auto-scroll fallback
+  // Optional gentle auto-scroll fallback (strictly across speakable sentences)
   useEffect(() => {
     if (autoScrollTimerRef.current) {
       window.clearInterval(autoScrollTimerRef.current);
@@ -783,15 +967,15 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
     const msPerLine = Math.max(1200, Math.round((60 / autoScrollWpm) * 14 * 1000));
     autoScrollTimerRef.current = window.setInterval(() => {
       setCurrentIndex((prev) => {
-        const next = Math.min(sentences.length - 1, prev + 1);
-        setNextIndex(Math.min(sentences.length - 1, next + 1));
+        const next = getNextSpeakableIndex(sentences, prev);
+        setNextIndex(getNextSpeakableIndex(sentences, next));
         return next;
       });
     }, msPerLine);
     return () => {
       if (autoScrollTimerRef.current) window.clearInterval(autoScrollTimerRef.current);
     };
-  }, [autoScroll, autoScrollWpm, sentences.length]);
+  }, [autoScroll, autoScrollWpm, sentences]);
 
   const themeStyles = useMemo(() => {
     switch (theme) {
@@ -1016,7 +1200,7 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
 
           <button
             type="button"
-            onClick={() => jumpToLine(0)}
+            onClick={() => jumpToLine(getFirstSpeakableIndex(sentences))}
             className="inline-flex items-center gap-1 rounded-[4px] border border-white/15 px-2.5 py-1.5 text-xs font-medium text-[#f1faee] hover:bg-white/10"
           >
             <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1308,6 +1492,18 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
             <span className="text-[11px] text-[#a8dadc]/75">
               {t('teleprompter.trackingModeHint')}
             </span>
+            <label
+              className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[#f1faee]"
+              data-testid="teleprompter-show-annotations-toggle"
+            >
+              <input
+                type="checkbox"
+                checked={showAnnotationsWhileTracking}
+                onChange={(e) => setShowAnnotationsWhileTracking(e.target.checked)}
+                className="accent-[#2d8b8b]"
+              />
+              <span>{t('teleprompter.showAnnotationsWhileTracking')}</span>
+            </label>
           </div>
         </div>
       )}
@@ -1323,6 +1519,41 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
           }}
         >
           {sentences.map((s, idx) => {
+            const speakable = isSpeakableSentence(s);
+            if (!speakable) {
+              if (isListening && !showAnnotationsWhileTracking) {
+                return null;
+              }
+              if (s.kind === 'cue') {
+                return (
+                  <div
+                    key={s.index}
+                    data-testid="teleprompter-cue-item"
+                    aria-label={`${t('teleprompter.cueAriaLabel')}: ${s.text}`}
+                    className="px-4 py-1"
+                  >
+                    <span className="inline-block rounded-full border border-white/10 bg-white/5 px-3 py-1 text-xs italic text-[#a8dadc]/70">
+                      {s.text}
+                    </span>
+                  </div>
+                );
+              }
+              return (
+                <button
+                  key={s.index}
+                  type="button"
+                  data-testid="teleprompter-heading-item"
+                  aria-label={`${t('teleprompter.headingAriaLabel')}: ${s.text}`}
+                  onClick={() => jumpToLine(idx)}
+                  className="mt-6 flex w-full items-center gap-3 border-b border-white/10 px-4 pb-1.5 pt-2 text-left transition-colors first:mt-0 hover:border-[#a8dadc]/40"
+                >
+                  <span className="font-heading text-xs font-semibold uppercase tracking-widest text-[#a8dadc]/75">
+                    {s.text}
+                  </span>
+                </button>
+              );
+            }
+
             const isSpoken = idx < currentIndex;
             const isCurrent = idx === currentIndex;
             const isNextCue = idx === nextIndex && nextIndex !== currentIndex;
@@ -1332,6 +1563,7 @@ export const TeleprompterView: React.FC<TeleprompterViewProps> = ({
                 key={s.index}
                 ref={isCurrent ? activeLineRef : null}
                 type="button"
+                data-testid="teleprompter-spoken-item"
                 onClick={() => jumpToLine(idx)}
                 style={{
                   fontSize: `${fontSizePx}px`,

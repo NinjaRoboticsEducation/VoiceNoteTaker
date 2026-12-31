@@ -48,7 +48,7 @@ from .teleprompter.matcher import (
     ForgivingTeleprompterMatcher,
     TeleprompterCue,
     TrackingMode,
-    split_script_sentences,
+    parse_script_segments,
 )
 from .templates_store import (
     create_template,
@@ -1607,7 +1607,8 @@ def create_app(
 
     @app.post("/api/teleprompter/prepare")
     async def post_teleprompter_prepare(req: TeleprompterPrepareRequest) -> dict[str, Any]:
-        sentences = split_script_sentences(req.text, req.language)
+        segments = parse_script_segments(req.text, req.language)
+        initial_index = next((seg.index for seg in segments if seg.speakable), 0)
         route = active_router.resolve_route("teleprompter")
         tiny_running = False
         engine_name = "manual-fallback"
@@ -1623,7 +1624,16 @@ def create_app(
 
         return {
             "session_id": f"tp-{uuid.uuid4().hex[:10]}",
-            "sentences": [{"index": idx, "text": txt} for idx, txt in enumerate(sentences)],
+            "sentences": [
+                {
+                    "index": seg.index,
+                    "text": seg.text,
+                    "kind": seg.kind,
+                    "speakable": seg.speakable,
+                }
+                for seg in segments
+            ],
+            "initial_index": initial_index,
             "engine": engine_name,
             "whisper_tiny_running": tiny_running,
         }
@@ -1648,6 +1658,26 @@ def create_app(
         local_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=3)
         worker_task: asyncio.Task[None] | None = None
         manual_jump_ts = 0.0
+        trace_enabled = os.getenv("VOICENOTE_TELEPROMPTER_TRACE", "").strip() == "1"
+        trace_path = config.get_logs_dir() / "teleprompter_trace.jsonl"
+        trace_t0 = time.monotonic()
+
+        def _trace_event(event: str, **fields: Any) -> None:
+            if not trace_enabled:
+                return
+            try:
+                trace_path.parent.mkdir(parents=True, exist_ok=True)
+                record = {
+                    "ts": round(time.time(), 3),
+                    "rel_s": round(time.monotonic() - trace_t0, 3),
+                    "session": consumer_id,
+                    "event": event,
+                    **fields,
+                }
+                with trace_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            except Exception:  # noqa: BLE001
+                pass
 
         def _build_cue_payload(
             cue: TeleprompterCue,
@@ -1680,7 +1710,23 @@ def create_app(
         ) -> None:
             if matcher is None or not transcript.strip():
                 return
+            prev_idx = matcher.current_index
             cue = matcher.process_transcript(transcript, is_final=is_final)
+            _trace_event(
+                "cue",
+                engine=engine_label,
+                is_final=is_final,
+                heard_text=transcript.strip(),
+                prev_index=prev_idx,
+                current_index=cue.current_index,
+                next_index=cue.next_index,
+                confidence=cue.confidence,
+                tracking_state=cue.tracking_state,
+                intra_sentence_progress=cue.intra_sentence_progress,
+                matched_token_index=cue.matched_token_index,
+                jumped_from=cue.jumped_from,
+                recent_tokens=list(getattr(matcher, "_recent_tokens", [])[-18:]),
+            )
             await _safe_send(
                 _build_cue_payload(
                     cue,
@@ -1700,6 +1746,8 @@ def create_app(
                     if matcher is None:
                         continue
                     epoch_before = matcher.jump_epoch
+                    q_depth = local_queue.qsize()
+                    stt_t0 = time.perf_counter()
                     transcript = await active_teleprompter.transcribe_local_chunk(
                         raw_audio,
                         language,
@@ -1707,7 +1755,18 @@ def create_app(
                         allow_fallback_when_cloud=allow_local_fallback or fallback_latched,
                         filter_hallucinations=True,
                     )
-                    if matcher is None or matcher.jump_epoch != epoch_before:
+                    stt_ms = round((time.perf_counter() - stt_t0) * 1000.0, 1)
+                    epoch_changed = matcher is None or matcher.jump_epoch != epoch_before
+                    _trace_event(
+                        "stt_chunk",
+                        engine=active_teleprompter.active_local_engine,
+                        audio_bytes=len(raw_audio),
+                        queue_depth=q_depth,
+                        stt_ms=stt_ms,
+                        transcript=transcript or "",
+                        epoch_changed=epoch_changed,
+                    )
+                    if epoch_changed:
                         continue
                     if transcript:
                         await _process_and_send_cue(
@@ -1812,11 +1871,39 @@ def create_app(
                             cloud_session = None
                         fallback_latched = False
                         raw_sentences = data.get("sentences") or []
-                        sentences = [
-                            str(item["text"] if isinstance(item, dict) else item)
-                            for item in raw_sentences
-                            if str(item["text"] if isinstance(item, dict) else item).strip()
-                        ]
+                        sentences: list[str] = []
+                        speakable_mask: list[bool] = []
+                        match_texts: list[str | None] = []
+                        for item in raw_sentences:
+                            if isinstance(item, dict):
+                                txt = str(item.get("text") or "")
+                                if not txt.strip():
+                                    continue
+                                sentences.append(txt)
+                                raw_speakable = item.get("speakable")
+                                if raw_speakable is None:
+                                    raw_kind = str(item.get("kind") or "spoken")
+                                    speakable_mask.append(raw_kind == "spoken")
+                                else:
+                                    speakable_mask.append(bool(raw_speakable))
+                                raw_mt = item.get("match_text")
+                                if isinstance(raw_mt, str) and raw_mt.strip():
+                                    match_texts.append(raw_mt)
+                                else:
+                                    # Recompute inline-cue-stripped match text for spoken dicts without explicit match_text
+                                    parsed_inline = parse_script_segments(txt, str(data.get("language") or "en"))
+                                    if len(parsed_inline) == 1 and parsed_inline[0].match_text is not None:
+                                        match_texts.append(parsed_inline[0].match_text)
+                                    else:
+                                        match_texts.append(None)
+                            else:
+                                txt = str(item)
+                                if not txt.strip():
+                                    continue
+                                sentences.append(txt)
+                                speakable_mask.append(True)
+                                match_texts.append(None)
+
                         language = str(data.get("language") or "en")
                         start_idx = int(data.get("current_index") or 0)
                         raw_tracking_mode = str(data.get("tracking_mode") or "presentation")
@@ -1828,6 +1915,23 @@ def create_app(
                             language=language,
                             current_index=start_idx,
                             tracking_mode=tracking_mode,
+                            speakable_mask=speakable_mask,
+                            match_texts=match_texts,
+                        )
+                        _trace_event(
+                            "init",
+                            language=language,
+                            tracking_mode=tracking_mode,
+                            start_index=start_idx,
+                            initial_index=matcher.current_index,
+                            sentences=[
+                                {
+                                    "index": idx,
+                                    "text": txt,
+                                    "speakable": speakable_mask[idx] if idx < len(speakable_mask) else True,
+                                }
+                                for idx, txt in enumerate(sentences)
+                            ],
                         )
                         raw_override = data.get("provider_override")
                         provider_override = str(raw_override) if raw_override else None
@@ -2029,13 +2133,22 @@ def create_app(
                             )
                         )
                     elif msg_type == "jump" and matcher is not None:
+                        prev_idx = matcher.current_index
+                        requested_idx = int(data.get("index") or 0)
                         raw_epoch = data.get("epoch")
                         epoch_arg = (
                             int(raw_epoch)
                             if isinstance(raw_epoch, (int, float)) and not isinstance(raw_epoch, bool)
                             else None
                         )
-                        cue = matcher.jump(int(data.get("index") or 0), epoch=epoch_arg)
+                        cue = matcher.jump(requested_idx, epoch=epoch_arg)
+                        _trace_event(
+                            "manual_jump",
+                            prev_index=prev_idx,
+                            requested_index=requested_idx,
+                            landed_index=cue.current_index,
+                            epoch=cue.jump_epoch,
+                        )
                         while not local_queue.empty():
                             try:
                                 local_queue.get_nowait()

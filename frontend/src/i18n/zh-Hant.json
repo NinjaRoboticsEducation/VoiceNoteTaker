@@ -175,7 +175,7 @@
     "customOutlineLabel": "自訂段落大綱",
     "customOutlineGuide": "每行一個段落：- 段落名稱：選填說明或引導",
     "customOutlinePlaceholder": "- Hook (15s)：用切身痛點或驚人數據開場\n- 重點 1：說明核心概念並舉一個簡短例子\n- 總結與行動呼籲：收尾並提出明確下一步",
-    "customOutlineExample": "- Hook (15s)：用核心問題或令人意外的結果開場\n- Key Point 1：拆解主要觀點並搭配具體案例\n- Key Point 2：分享實務流程或操作步驟\n- Common Pitfall：點出一個最常見的誤區\n- Summary & CTA：總結重點並邀請觀眾採取行動",
+    "customOutlineExample": "## 開場吸引\n直接用觀眾最有感的情境開場，自然帶出這件事為什麼重要。\n\n## 核心內容與重點\n用像平常聊天一樣流暢的口語句子，依序把重點講清楚，不要寫成條列筆記。\n\n## 實際案例\n分享一個真實經驗或示範畫面，讓觀眾馬上聽懂。\n\n## 總結與行動呼籲\n用一句話收尾核心收穫，並邀請觀眾採取下一步行動。",
     "insertExampleBtn": "插入範例",
     "applyTemplateBtn": "產生結構化腳本",
     "tryAnotherTemplateBtn": "重新套用範本",
@@ -368,7 +368,11 @@
     "trackingModeLabel": "追蹤安全模式",
     "modePresentationSafe": "簡報安全",
     "modeStrictLock": "嚴格鎖定",
-    "trackingModeHint": "簡報安全需連續兩句確認才會跳轉；嚴格鎖定僅允許逐行向前推進。"
+    "trackingModeHint": "簡報安全需連續兩句確認才會跳轉；嚴格鎖定僅允許逐行向前推進。",
+    "showAnnotationsWhileTracking": "追蹤時顯示標題與提示",
+    "headingAriaLabel": "章節標題",
+    "cueAriaLabel": "簡報提示",
+    "annotationsHiddenHint": "語音追蹤進行中已自動隱藏標題與提示。"
   },
   "askWiki": {
     "title": "Ask Wiki 與內容混編工作室",

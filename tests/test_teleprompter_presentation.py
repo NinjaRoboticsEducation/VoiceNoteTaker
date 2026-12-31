@@ -57,28 +57,41 @@ def _make_wav_16k(duration_samples: int = 1600) -> bytes:
 
 def test_mumbling_fillers_and_ja_particles_hold_position() -> None:
     en_matcher = ForgivingTeleprompterMatcher(EN_DECK, language="en")
-    for filler in (
-        "um ah so basically",
-        "the and to of in on for with",
-        "yeah okay well right like just really",
-        "er ah uh hmm ok so",
+    for idx, filler in enumerate(
+        (
+            "um ah so basically",
+            "the and to of in on for with",
+            "yeah okay well right like just really",
+            "er ah uh hmm ok so",
+        )
     ):
         cue = en_matcher.process_transcript(filler)
-        assert cue.off_script is True
-        assert cue.tracking_state == "off_script"
+        # Sustained off-script enters at 4th non-filler miss; holds position throughout
+        if idx < 3:
+            assert cue.off_script is False
+            assert cue.tracking_state == "tracking"
+        else:
+            assert cue.off_script is True
+            assert cue.tracking_state == "off_script"
         assert cue.current_index == 0
         assert en_matcher.token_cursor == 0
 
     ja_matcher = ForgivingTeleprompterMatcher(JA_DECK, language="ja")
-    for filler in (
-        "えーと、あのですね、と思います",
-        "あのー、ええと、ですね",
-        "のてにはをがとでも",
-        "していますしているという",
+    for idx, filler in enumerate(
+        (
+            "えーと、あのですね、と思います",
+            "あのー、ええと、ですね",
+            "のてにはをがとでも",
+            "していますしているという",
+        )
     ):
         cue = ja_matcher.process_transcript(filler)
-        assert cue.off_script is True
-        assert cue.tracking_state == "off_script"
+        if idx < 3:
+            assert cue.off_script is False
+            assert cue.tracking_state == "tracking"
+        else:
+            assert cue.off_script is True
+            assert cue.tracking_state == "off_script"
         assert cue.current_index == 0
         assert ja_matcher.token_cursor == 0
 
@@ -97,10 +110,10 @@ def test_single_false_collision_relocks_then_discards() -> None:
     assert matcher.current_index == 0
     assert matcher._pending_candidate is not None
 
-    # Next off-script chunk discards the unconfirmed proposal and moves to off_script.
+    # Next off-script chunk discards the unconfirmed proposal and stays calm until 4 misses.
     miss = matcher.process_transcript("sorry my coffee spilled near the podium")
-    assert miss.off_script is True
-    assert miss.tracking_state == "off_script"
+    assert miss.off_script is False
+    assert miss.tracking_state == "tracking"
     assert miss.current_index == 0
     assert matcher._pending_candidate is None
 
@@ -115,10 +128,14 @@ def test_extended_adlib_then_two_chunk_recovery_en_and_ja() -> None:
         "anyway that detour helps frame why reliability matters so much",
         "alright enough joking around let us return to the slides",
     ]
-    for line in adlibs:
+    for idx, line in enumerate(adlibs):
         cue = en_matcher.process_transcript(line)
-        assert cue.off_script is True
-        assert cue.tracking_state == "off_script"
+        if idx < 3:
+            assert cue.off_script is False
+            assert cue.tracking_state == "tracking"
+        else:
+            assert cue.off_script is True
+            assert cue.tracking_state == "off_script"
         assert cue.current_index == 0
 
     assert len(en_matcher._recent_tokens) == 0
@@ -147,10 +164,14 @@ def test_extended_adlib_then_two_chunk_recovery_en_and_ja() -> None:
         "休憩時間に美味しい抹茶ラテをいただきました",
         "それでは本題のスライドに戻りましょう",
     ]
-    for line in ja_adlibs:
+    for idx, line in enumerate(ja_adlibs):
         cue = ja_matcher.process_transcript(line)
-        assert cue.off_script is True
-        assert cue.tracking_state == "off_script"
+        if idx < 3:
+            assert cue.off_script is False
+            assert cue.tracking_state == "tracking"
+        else:
+            assert cue.off_script is True
+            assert cue.tracking_state == "off_script"
         assert cue.current_index == 0
 
     jp1 = ja_matcher.process_transcript(
@@ -255,22 +276,29 @@ def test_strict_lock_advances_plus_one_only() -> None:
     assert c1.off_script is False
     assert c1.current_index == 1
 
-    # Skip +2 is strictly blocked
+    # Skip +2 is strictly blocked (holds calmly in tracking below 4 misses)
     skip2 = matcher.process_transcript(
         "Database failover drills completed inside forty five seconds without packet loss"
     )
-    assert skip2.off_script is True
-    assert skip2.tracking_state == "off_script"
+    assert skip2.off_script is False
+    assert skip2.tracking_state == "tracking"
     assert matcher.current_index == 1
 
     # Large forward skip (+8) and repeat confirm are both blocked
-    for _ in range(2):
+    for idx in range(2):
         far = matcher.process_transcript(
             "Finally we share pricing projections and invite executive questions"
         )
-        assert far.off_script is True
-        assert far.tracking_state == "off_script"
         assert matcher.current_index == 1
+        assert far.off_script is False
+        assert far.tracking_state == "tracking"
+    # 4th consecutive blocked skip transitions cleanly to off_script
+    far4 = matcher.process_transcript(
+        "Finally we share pricing projections and invite executive questions"
+    )
+    assert far4.off_script is True
+    assert far4.tracking_state == "off_script"
+    assert matcher.current_index == 1
 
     # Backward recovery is strictly blocked even on 2 sequential chunks behind cursor
     matcher.jump(4)
@@ -280,10 +308,10 @@ def test_strict_lock_advances_plus_one_only() -> None:
     b2 = matcher.process_transcript(
         "Today we review cloud latency benchmarks across three regional clusters"
     )
-    assert b1.off_script is True
-    assert b1.tracking_state == "off_script"
-    assert b2.off_script is True
-    assert b2.tracking_state == "off_script"
+    assert b1.off_script is False
+    assert b1.tracking_state == "tracking"
+    assert b2.off_script is False
+    assert b2.tracking_state == "tracking"
     assert matcher.current_index == 4
 
     # Switching live from presentation to strict_lock clears pending candidate

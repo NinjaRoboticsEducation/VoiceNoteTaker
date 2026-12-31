@@ -30,6 +30,7 @@ from ..audio.live import (
     extract_pcm_16k,
     filter_whisper_hallucinations,
 )
+from ..audio.sensevoice_worker import resolve_sensevoice_language
 from ..audio.stt import WHISPER_LANG_MAP
 from ..models.router import HybridModelRouter
 
@@ -74,6 +75,7 @@ def build_sensevoice_worker_command(
     host: str | None = None,
     port: int | None = None,
     physical_cores: int | None = None,
+    language: str = "auto",
 ) -> list[str]:
     """Builds loopback-only sensevoice_worker subprocess CLI arguments for port 18082."""
     threads = str(_compute_whisper_tiny_threads(physical_cores))
@@ -90,7 +92,7 @@ def build_sensevoice_worker_command(
         "--threads",
         threads,
         "--language",
-        "auto",
+        resolve_sensevoice_language(language),
     ]
 
 
@@ -461,7 +463,11 @@ class TeleprompterEngine:
             started = self.start_live_stt(allow_fallback_when_cloud=allow_fallback_when_cloud)
             if not started:
                 return ""
-        stt_lang = "auto" if language == "auto" else WHISPER_LANG_MAP.get(language, "en")
+        stt_lang = (
+            resolve_sensevoice_language(language)
+            if language in {"auto", "en", "ja", "zh", "zh-Hant", "zh-Hans"}
+            else WHISPER_LANG_MAP.get(language, resolve_sensevoice_language(language))
+        )
         data = {
             "language": stt_lang,
             "response_format": "json",

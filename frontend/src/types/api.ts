@@ -162,6 +162,7 @@ export interface TemplateDefinition {
   name: string;
   description: string;
   sections: string[];
+  speaking_style?: string;
   is_builtin?: boolean;
   is_customized?: boolean;
 }
@@ -352,11 +353,14 @@ export interface AskWikiResult {
 export interface TeleprompterSentence {
   index: number;
   text: string;
+  kind?: 'spoken' | 'heading' | 'cue';
+  speakable?: boolean;
 }
 
 export interface TeleprompterPrepareResponse {
   session_id: string;
   sentences: TeleprompterSentence[];
+  initial_index?: number;
   engine: string;
   whisper_tiny_running: boolean;
 }
